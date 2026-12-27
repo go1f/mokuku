@@ -1,5 +1,197 @@
 import Foundation
 
+// MARK: - 多浏览器标签页适配（Chrome / Edge / Safari）
+
+public enum SupportedBrowser: String, CaseIterable, Codable, Equatable, Hashable, Sendable {
+    case chrome
+    case edge
+    case safari
+
+    public var bundleID: String {
+        switch self {
+        case .chrome: return "com.google.Chrome"
+        case .edge: return "com.microsoft.edgemac"
+        case .safari: return "com.apple.Safari"
+        }
+    }
+
+    public var appName: String {
+        switch self {
+        case .chrome: return "Google Chrome"
+        case .edge: return "Microsoft Edge"
+        case .safari: return "Safari"
+        }
+    }
+
+    public var displayName: String {
+        switch self {
+        case .chrome: return "Chrome"
+        case .edge: return "Edge"
+        case .safari: return "Safari"
+        }
+    }
+
+    public var isChromium: Bool {
+        switch self {
+        case .chrome, .edge: return true
+        case .safari: return false
+        }
+    }
+}
+
+// MARK: - 速切触发键模式（支持替换系统 ⌘Tab / 保留系统用 ⌥Tab / 双支持）
+
+public enum SwitcherTriggerMode: String, CaseIterable, Codable, Equatable, Sendable {
+    case commandTab
+    case optionTab
+    case both
+
+    public var displayTitle: String {
+        switch self {
+        case .commandTab: return "⌘ Tab（替换系统切换）"
+        case .optionTab: return "⌥ Tab（保留系统 ⌘Tab）"
+        case .both: return "⌘ Tab 与 ⌥ Tab 均可"
+        }
+    }
+
+    public var badge: String {
+        switch self {
+        case .commandTab: return "⌘"
+        case .optionTab: return "⌥"
+        case .both: return "⌘/⌥"
+        }
+    }
+}
+
+// MARK: - 插件语义版本比较（支持独立热更新判断）
+
+public enum PluginVersionCompare {
+    public static func isNewer(_ remote: String, than local: String) -> Bool {
+        let r = parse(remote)
+        let l = parse(local)
+        guard !r.isEmpty else { return false }
+        let count = max(r.count, l.count)
+        for i in 0..<count {
+            let rv = i < r.count ? r[i] : 0
+            let lv = i < l.count ? l[i] : 0
+            if rv != lv { return rv > lv }
+        }
+        return false
+    }
+
+    private static func parse(_ version: String) -> [Int] {
+        let cleaned = version
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .drop(while: { $0 == "v" || $0 == "V" })
+            .prefix(while: { $0.isNumber || $0 == "." })
+        guard !cleaned.isEmpty else { return [] }
+        return cleaned.split(separator: ".").compactMap { Int($0) }
+    }
+}
+
+// MARK: - 速切手势状态机（无脑轻按一次秒切，长按/连按才弹面板，打字粘性搜索）
+
+public enum SwitcherGestureAction: Equatable, Sendable {
+    case prepareAndArmPanel(reverse: Bool)
+    case commitImmediate(reverse: Bool)
+    case showPanelNow
+    case step(delta: Int)
+    case commitSelected
+    case enterSearch(initialText: String)
+    case none
+}
+
+public struct SwitcherGestureMachine: Sendable {
+    public enum State: Equatable, Sendable {
+        case idle
+        case armedNoPanel
+        case panelHold
+        case stickySearch
+    }
+
+    public let panelDelaySeconds: Double
+    public private(set) var state: State = .idle
+    private var armedAt: Double = 0
+    private var armedReverse: Bool = false
+
+    public init(panelDelaySeconds: Double = 0.12) {
+        self.panelDelaySeconds = max(0.02, panelDelaySeconds)
+    }
+
+    public var isPanelVisibleState: Bool {
+        state == .panelHold || state == .stickySearch
+    }
+
+    public mutating func onTriggerTab(
+        reverse: Bool,
+        modifierAlreadyReleased: Bool,
+        at now: Double
+    ) -> SwitcherGestureAction {
+        switch state {
+        case .idle:
+            if modifierAlreadyReleased {
+                // 轻按瞬间修饰键已松开：零闪烁直接秒切回上一个窗口/标签页！
+                state = .idle
+                return .commitImmediate(reverse: reverse)
+            }
+            state = .armedNoPanel
+            armedAt = now
+            armedReverse = reverse
+            return .prepareAndArmPanel(reverse: reverse)
+
+        case .armedNoPanel:
+            // 在 120ms 缓冲期内再次按 Tab：立刻展开面板并再步进一项
+            state = .panelHold
+            return .step(delta: reverse ? -1 : 1)
+
+        case .panelHold, .stickySearch:
+            return .step(delta: reverse ? -1 : 1)
+        }
+    }
+
+    public mutating func onPanelGraceElapsed(at now: Double) -> SwitcherGestureAction {
+        guard state == .armedNoPanel, (now - armedAt) >= panelDelaySeconds else {
+            return .none
+        }
+        state = .panelHold
+        return .showPanelNow
+    }
+
+    public mutating func onModifierReleased(at now: Double) -> SwitcherGestureAction {
+        switch state {
+        case .armedNoPanel, .panelHold:
+            state = .idle
+            return .commitSelected
+        case .stickySearch, .idle:
+            return .none
+        }
+    }
+
+    public mutating func onTypeToSearch(_ text: String) -> SwitcherGestureAction {
+        switch state {
+        case .armedNoPanel, .panelHold:
+            state = .stickySearch
+            return .enterSearch(initialText: text)
+        case .stickySearch:
+            return .enterSearch(initialText: text)
+        case .idle:
+            return .none
+        }
+    }
+
+    public mutating func enterStickySearchDirectly() {
+        state = .stickySearch
+    }
+
+    public mutating func reset() {
+        state = .idle
+        armedAt = 0
+        armedReverse = false
+    }
+}
+
+// MARK: - 速切条目模型
+
 public enum SwitcherItemKind: Equatable, Sendable {
     case window(
         pid: Int32,
@@ -16,7 +208,8 @@ public enum SwitcherItemKind: Equatable, Sendable {
         title: String,
         url: String,
         host: String,
-        displayName: String
+        displayName: String,
+        browser: SupportedBrowser
     )
 }
 
@@ -30,6 +223,8 @@ public struct SwitcherItem: Identifiable, Equatable, Sendable {
     public let kind: SwitcherItemKind
     public let lastActiveAt: Double
     public let isChromeTab: Bool
+
+    public var isBrowserTab: Bool { isChromeTab }
 
     public init(
         id: String,
@@ -54,7 +249,10 @@ public struct SwitcherItem: Identifiable, Equatable, Sendable {
     }
 }
 
+public typealias BrowserTabRecord = ChromeTabRecord
+
 public struct ChromeTabRecord: Equatable, Sendable {
+    public let browser: SupportedBrowser
     public let windowID: Int
     public let tabIndex: Int
     public let isActive: Bool
@@ -63,6 +261,7 @@ public struct ChromeTabRecord: Equatable, Sendable {
     public let displayName: String
 
     public init(
+        browser: SupportedBrowser = .chrome,
         windowID: Int,
         tabIndex: Int,
         isActive: Bool,
@@ -70,6 +269,7 @@ public struct ChromeTabRecord: Equatable, Sendable {
         url: String,
         displayName: String = ""
     ) {
+        self.browser = browser
         self.windowID = windowID
         self.tabIndex = tabIndex
         self.isActive = isActive
@@ -81,8 +281,10 @@ public struct ChromeTabRecord: Equatable, Sendable {
     public var host: String {
         guard let components = URLComponents(string: url),
               let h = components.host, !h.isEmpty else {
-            if url.hasPrefix("chrome://") {
-                return String(url.dropFirst("chrome://".count).prefix { $0 != "/" })
+            for scheme in ["chrome://", "edge://", "favorites://"] {
+                if url.hasPrefix(scheme) {
+                    return String(url.dropFirst(scheme.count).prefix { $0 != "/" })
+                }
             }
             return ""
         }
@@ -90,13 +292,13 @@ public struct ChromeTabRecord: Equatable, Sendable {
     }
 
     public var mruKey: String {
-        "chrome:\(windowID):\(url)"
+        "\(browser.rawValue):\(windowID):\(url)"
     }
 }
 
-/// 窗口粒度 + Chrome 最近访问标签页的统一 MRU 排序与模糊搜索内核。
+/// 窗口粒度 + 多浏览器（Chrome / Edge / Safari）最近访问标签页的统一 MRU 排序与模糊搜索内核。
 public struct SwitcherMRUTracker: Sendable {
-    public static let chromeBundleID = "com.google.Chrome"
+    public static let chromeBundleID = SupportedBrowser.chrome.bundleID
     public let maxEntries: Int
     private var windowScores: [String: Double] = [:]
     private var chromeTabScores: [String: Double] = [:]
@@ -131,7 +333,7 @@ public struct SwitcherMRUTracker: Sendable {
         dict = Dictionary(uniqueKeysWithValues: sorted.map { ($0.key, $0.value) })
     }
 
-    /// 融合普通窗口与 Chrome 最近访问标签页，按「当前焦点置顶 → MRU 降序 → 原 Z-order」返回列表。
+    /// 兼容旧签名（仅 Chrome）。
     public func buildOrderedItems(
         windows: [SwitcherItem],
         chromeTabs: [ChromeTabRecord],
@@ -139,13 +341,38 @@ public struct SwitcherMRUTracker: Sendable {
         activeWindowKey: String?,
         activeChromeTabKey: String?
     ) -> [SwitcherItem] {
+        let enabled: Set<SupportedBrowser> = includeChromeTabs ? [.chrome] : []
+        let activeKeys: [SupportedBrowser: String] = activeChromeTabKey.map { [.chrome: $0] } ?? [:]
+        return buildOrderedItems(
+            windows: windows,
+            browserTabs: chromeTabs,
+            enabledBrowsers: enabled,
+            activeWindowKey: activeWindowKey,
+            activeBrowserTabKeys: activeKeys
+        )
+    }
+
+    /// 多浏览器融合排序：「当前焦点置顶 → MRU 降序 → 原 Z-order」。
+    /// 仅当某浏览器已启用 **且实际返回了标签页** 时才折叠它的原生窗口条目，未授权/未读到标签页时保留原生窗口条目。
+    public func buildOrderedItems(
+        windows: [SwitcherItem],
+        browserTabs: [BrowserTabRecord],
+        enabledBrowsers: Set<SupportedBrowser>,
+        activeWindowKey: String?,
+        activeBrowserTabKeys: [SupportedBrowser: String]
+    ) -> [SwitcherItem] {
         var combined: [(item: SwitcherItem, isCurrent: Bool, score: Double, originalOrder: Int)] = []
         var orderCounter = 0
 
-        let mergeChrome = includeChromeTabs && !chromeTabs.isEmpty
+        let activeMergedBrowsers = Set(
+            browserTabs
+                .filter { enabledBrowsers.contains($0.browser) }
+                .map(\.browser)
+        )
+        let mergedBundleIDs = Set(activeMergedBrowsers.map(\.bundleID))
 
         for win in windows {
-            if mergeChrome && win.bundleID == Self.chromeBundleID {
+            if mergedBundleIDs.contains(win.bundleID) {
                 continue
             }
             let score = windowScores[win.id] ?? win.lastActiveAt
@@ -165,26 +392,29 @@ public struct SwitcherMRUTracker: Sendable {
             orderCounter += 1
         }
 
-        if mergeChrome {
+        if !activeMergedBrowsers.isEmpty {
             var seenIDs = Set<String>()
-            // 按 MRU 去重；若同窗同 URL 出现多条则追加 #tabIndex 保证 ID 唯一。
-            for tab in chromeTabs {
+            for tab in browserTabs where activeMergedBrowsers.contains(tab.browser) {
                 var itemID = tab.mruKey
                 if seenIDs.contains(itemID) {
                     itemID = "\(tab.mruKey)#\(tab.tabIndex)"
                 }
                 seenIDs.insert(itemID)
                 let score = chromeTabScores[tab.mruKey] ?? chromeTabScores[itemID] ?? 0
-                let isCurrent = (activeChromeTabKey != nil && (tab.mruKey == activeChromeTabKey || itemID == activeChromeTabKey))
+                let activeKeyForBrowser = activeBrowserTabKeys[tab.browser]
+                let isCurrent = (activeKeyForBrowser != nil &&
+                                 (tab.mruKey == activeKeyForBrowser || itemID == activeKeyForBrowser))
                 let title = tab.title.trimmingCharacters(in: .whitespacesAndNewlines)
                 let host = tab.host
-                let subtitle = host.isEmpty ? "Chrome 标签页" : host
+                let subtitle = host.isEmpty
+                    ? "\(tab.browser.displayName) 标签页"
+                    : "\(tab.browser.displayName) · \(host)"
                 let item = SwitcherItem(
                     id: itemID,
                     title: title.isEmpty ? (host.isEmpty ? tab.url : host) : title,
                     subtitle: subtitle,
-                    appName: "Google Chrome",
-                    bundleID: Self.chromeBundleID,
+                    appName: tab.browser.appName,
+                    bundleID: tab.browser.bundleID,
                     displayName: tab.displayName,
                     kind: .chromeTab(
                         windowID: tab.windowID,
@@ -192,7 +422,8 @@ public struct SwitcherMRUTracker: Sendable {
                         title: title,
                         url: tab.url,
                         host: host,
-                        displayName: tab.displayName
+                        displayName: tab.displayName,
+                        browser: tab.browser
                     ),
                     lastActiveAt: score,
                     isChromeTab: true
@@ -272,11 +503,15 @@ public struct SwitcherMRUTracker: Sendable {
         return ni == needle.endIndex
     }
 
-    /// 解析以 `\u{1E}` 分隔记录、`\u{1F}` 分隔字段的 Chrome AppleScript 输出。
-    /// 每条记录 5 个字段：`windowID`, `tabIndex`, `isActive(1|0)`, `title`, `url`。
     public static func parseChromeTabsOutput(_ raw: String) -> [ChromeTabRecord] {
+        parseBrowserTabsOutput(raw, browser: .chrome)
+    }
+
+    /// 解析以 `\u{1E}` 分隔记录、`\u{1F}` 分隔字段的浏览器 AppleScript 输出。
+    /// 每条记录 5 个字段：`windowID`, `tabIndex`, `isActive(1|0)`, `title`, `url`。
+    public static func parseBrowserTabsOutput(_ raw: String, browser: SupportedBrowser) -> [BrowserTabRecord] {
         guard !raw.isEmpty else { return [] }
-        var records: [ChromeTabRecord] = []
+        var records: [BrowserTabRecord] = []
         for chunk in raw.split(separator: "\u{1E}", omittingEmptySubsequences: true) {
             let parts = chunk.split(separator: "\u{1F}", maxSplits: 4, omittingEmptySubsequences: false)
             guard parts.count == 5,
@@ -289,7 +524,8 @@ public struct SwitcherMRUTracker: Sendable {
             let title = String(parts[3]).replacingOccurrences(of: "\r", with: " ").replacingOccurrences(of: "\n", with: " ")
             let url = String(parts[4]).trimmingCharacters(in: .whitespacesAndNewlines)
             guard !url.isEmpty else { continue }
-            records.append(ChromeTabRecord(
+            records.append(BrowserTabRecord(
+                browser: browser,
                 windowID: windowID,
                 tabIndex: tabIndex,
                 isActive: isActive,

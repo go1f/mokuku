@@ -40,7 +40,7 @@ struct WindowWorkspaceSettingsView: View {
 
     private var permissionSection: some View {
         Section("权限状态") {
-            LabeledContent("辅助功能（窗口调节与 ⌥Tab 拦截）") {
+            LabeledContent("辅助功能（窗口调节与 ⌘/⌥Tab 拦截）") {
                 HStack(spacing: 8) {
                     statusBadge(ok: ui.isTrusted, text: ui.isTrusted ? "已授权" : "未授权")
                     if !ui.isTrusted {
@@ -56,11 +56,14 @@ struct WindowWorkspaceSettingsView: View {
                 }
             }
 
-            LabeledContent("Chrome 自动化（最近标签页融合）") {
-                HStack(spacing: 8) {
-                    statusBadge(ok: switcher.chromeStatus == .authorized, text: switcher.chromeStatus.description)
-                    Button("检查/授权") {
-                        ext.switcher.probeChromeAutomation()
+            ForEach(SupportedBrowser.allCases, id: \.self) { browser in
+                let status = switcher.browserStatuses[browser] ?? (BrowserTabBridge.isInstalled(browser) ? .idle : .notInstalled)
+                LabeledContent("\(browser.displayName) 标签页融合") {
+                    HStack(spacing: 8) {
+                        statusBadge(ok: status == .authorized, text: status.shortLabel)
+                        Button(status == .authorized ? "刷新" : "授权 / 设置") {
+                            ext.switcher.authorizeBrowser(browser)
+                        }
                     }
                 }
             }
@@ -90,13 +93,28 @@ struct WindowWorkspaceSettingsView: View {
     }
 
     private var switcherSection: some View {
-        Section("窗口与标签页速切（⌥ Tab）") {
-            Toggle("启用 Windows 式 ⌥Tab 窗口级 MRU 切换器", isOn: $settings.switcherEnabled)
+        Section("窗口与标签页速切（⌘ / ⌥ Tab）") {
+            Toggle("启用窗口级 MRU 切换器（轻按一次秒切）", isOn: $settings.switcherEnabled)
                 .toggleStyle(.switch)
+
+            Picker("切换快捷键", selection: $settings.triggerMode) {
+                ForEach(SwitcherTriggerMode.allCases, id: \.self) { mode in
+                    Text(mode.displayTitle).tag(mode)
+                }
+            }
+            .disabled(!settings.switcherEnabled)
+
             Toggle("融合 Google Chrome 最近访问标签页", isOn: $settings.includeChromeTabs)
                 .toggleStyle(.switch)
                 .disabled(!settings.switcherEnabled)
-            Text("短按 ⌥Tab 秒切回上一个窗口/标签页；按住 ⌥ 连按 Tab 步进；面板出现时直接打字即可模糊搜索。")
+            Toggle("融合 Microsoft Edge 最近访问标签页", isOn: $settings.includeEdgeTabs)
+                .toggleStyle(.switch)
+                .disabled(!settings.switcherEnabled)
+            Toggle("融合 Safari 最近访问标签页", isOn: $settings.includeSafariTabs)
+                .toggleStyle(.switch)
+                .disabled(!settings.switcherEnabled)
+
+            Text("轻按一下 \(settings.triggerMode.badge)+Tab 立即切回上一个窗口/标签页（不闪面板）；按住超过 0.12 秒或连按才展开列表，打字即可模糊搜索。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }

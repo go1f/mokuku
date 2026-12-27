@@ -6,7 +6,7 @@ import SwiftUI
 @MainActor
 final class ClipboardExtension: NSObject {
     static let id = "clipboard-history"
-    static let title = "剪贴板"
+    static let title = "刚才复制了啥？"
     static var testStorageDirectory: URL?
     nonisolated(unsafe) static var disableSystemHooksForTesting = false
 
@@ -109,7 +109,7 @@ final class ClipboardExtension: NSObject {
         clearItem.target = self
 
         menu.addItem(.separator())
-        let settingsItem = menu.addItem(withTitle: "剪贴板设置…", action: #selector(openSettings), keyEquivalent: "")
+        let settingsItem = menu.addItem(withTitle: "刚才复制了啥设置…", action: #selector(openSettings), keyEquivalent: "")
         settingsItem.target = self
         return menu
     }

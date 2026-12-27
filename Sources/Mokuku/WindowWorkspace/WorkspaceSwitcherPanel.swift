@@ -184,19 +184,16 @@ private struct WorkspaceSwitcherView: View {
                                         controller.commitSelection(at: index)
                                     }
                                     .onHover { hovering in
-                                        if hovering && !controller.isSearchActive {
-                                            controller.selectedIndex = index
-                                        }
+                                        controller.handleRowHover(index: index, hovering: hovering)
                                     }
                             }
                         }
                         .padding(6)
                     }
-                    .onChange(of: controller.selectedIndex) { _, idx in
+                    .onChange(of: controller.keyboardScrollToken) { _, _ in
+                        let idx = controller.selectedIndex
                         guard idx >= 0, idx < controller.filteredItems.count else { return }
-                        withAnimation(.easeOut(duration: 0.1)) {
-                            proxy.scrollTo(controller.filteredItems[idx].id, anchor: .center)
-                        }
+                        proxy.scrollTo(controller.filteredItems[idx].id)
                     }
                 }
             }
@@ -206,8 +203,9 @@ private struct WorkspaceSwitcherView: View {
 
     private var footer: some View {
         HStack(spacing: 12) {
-            Text("⌥ Tab 切换")
-            Text("⌥ ⇧ Tab 反向")
+            Text("\(controller.triggerBadge) Tab 切换")
+            Text("轻按秒切")
+            Text("\(controller.triggerBadge) ⇧ Tab 反向")
             Text("↵ 跳转")
             Text("Esc 取消")
             Spacer()

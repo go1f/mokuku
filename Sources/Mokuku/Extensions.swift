@@ -108,7 +108,15 @@ struct ExtensionRegistration: Identifiable {
     let builtIn: Bool
     let isExternal: Bool
     let sourcePath: String?
+    let version: String
+    let updateFeedURL: String?
     let activate: (ExtensionContext) -> ActiveExtension
+
+    static var defaultHostVersion: String {
+        let short = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return short.isEmpty ? "2.5.1" : short
+    }
 
     init(
         id: String,
@@ -118,6 +126,8 @@ struct ExtensionRegistration: Identifiable {
         builtIn: Bool = false,
         isExternal: Bool = false,
         sourcePath: String? = nil,
+        version: String? = nil,
+        updateFeedURL: String? = nil,
         activate: @escaping (ExtensionContext) -> ActiveExtension
     ) {
         self.id = id
@@ -127,6 +137,8 @@ struct ExtensionRegistration: Identifiable {
         self.builtIn = builtIn
         self.isExternal = isExternal
         self.sourcePath = sourcePath
+        self.version = (version?.isEmpty == false) ? version! : (builtIn ? Self.defaultHostVersion : "1.0.0")
+        self.updateFeedURL = updateFeedURL
         self.activate = activate
     }
 }
@@ -135,6 +147,14 @@ struct ExtensionCatalog: Decodable, Sendable {
     struct Entry: Decodable, Sendable {
         let id: String
         let apiVersion: Int
+        let version: String?
+        let title: String?
+        let detail: String?
+        let symbol: String?
+        let downloadURL: String?
+        let sha256: String?
+        let notes: String?
+        let builtIn: Bool?
     }
     let schema: Int
     let extensions: [Entry]
@@ -169,6 +189,8 @@ final class ExtensionManager: ObservableObject {
     private let defaults: UserDefaults
     private let bubbles: BubbleHub
     let services: HostServices
+    let pluginUpdater = PluginUpdater()
+    private var lastCatalogEntries: [ExtensionCatalog.Entry] = []
     var presence: CompanionPresenceHub { services.presence }
     var lifecycle: SystemLifecycleService { services.lifecycle }
     var vision: VisionSensorService { services.vision }
@@ -213,6 +235,7 @@ final class ExtensionManager: ObservableObject {
         installed = defaults.dictionary(forKey: Self.preferenceKey) as? [String: Bool] ?? [:]
     }
 
+    var allRegistrations: [ExtensionRegistration] { registrations }
     var installedEntries: [ExtensionRegistration] { registrations.filter { installed[$0.id] != nil } }
     var enabledEntries: [ExtensionRegistration] { installedEntries.filter { active[$0.id] != nil } }
     var builtInEntries: [ExtensionRegistration] { registrations.filter(\.builtIn) }
@@ -221,6 +244,15 @@ final class ExtensionManager: ObservableObject {
     var availableExternalEntries: [ExtensionRegistration] { externalEntries.filter { installed[$0.id] == nil } }
     var remoteCatalogEntries: [ExtensionRegistration] { catalog.filter { !$0.builtIn && !$0.isExternal } }
 
+    func checkPluginUpdates() {
+        let regs = registrations
+        let entries = lastCatalogEntries
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.pluginUpdater.checkForUpdates(registrations: regs, catalogEntries: entries)
+        }
+    }
+
     func reloadExternalPlugins(in overrideDir: URL? = nil) {
         let discovered = ExternalPluginLoader.discover(in: overrideDir)
         let builtInAndLoaded = registrations.filter { !$0.isExternal || active[$0.id] != nil }
@@ -228,6 +260,14 @@ final class ExtensionManager: ObservableObject {
         var merged = builtInAndLoaded
         for entry in discovered where seen.insert(entry.id).inserted {
             merged.append(entry)
+        }
+        // 热更后同步刷新已在运行列表里的版本号/元数据
+        let discoveredByID = Dictionary(uniqueKeysWithValues: discovered.map { ($0.id, $0) })
+        merged = merged.map { current in
+            if current.isExternal, let fresh = discoveredByID[current.id] {
+                return fresh
+            }
+            return current
         }
         objectWillChange.send()
         registrations = merged
@@ -252,9 +292,11 @@ final class ExtensionManager: ObservableObject {
             do {
                 let result = try await fetch()
                 guard !Task.isCancelled, let self else { return }
+                lastCatalogEntries = result.extensions
                 let supported = Set(result.extensions.filter { $0.apiVersion == 1 }.map(\.id))
                 catalog = registrations.filter { supported.contains($0.id) }
                 catalogStatus = .loaded
+                await pluginUpdater.checkForUpdates(registrations: registrations, catalogEntries: lastCatalogEntries)
             } catch {
                 if !Task.isCancelled { self?.catalogStatus = .failed }
             }

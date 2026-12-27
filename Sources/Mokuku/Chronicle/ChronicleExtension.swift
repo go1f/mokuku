@@ -12,14 +12,14 @@ import Vision
 @MainActor
 enum ChronicleExtension {
     static let id = "chronicle"
-    static let title = "录己（AI 记忆底座）"
+    static let title = "偷记小本本"
     static var testStorageDirectory: URL?
 
     static var registration: ExtensionRegistration {
         ExtensionRegistration(
             id: id,
             title: title,
-            detail: "纯粹给 AI 读的静默底座：本地 SQLite + FTS5 + 关键帧归档生理、注意力与脱敏全量输入，附只读 CLI。",
+            detail: "给 AI 读的静默记忆底座：本地 SQLite + FTS5 + 关键帧 + L3 脱敏输入，附只读 CLI。",
             symbol: "cylinder.split.1x2",
             builtIn: true
         ) { context in
@@ -93,7 +93,7 @@ final class ChronicleController: ObservableObject {
     private var lastSampleTimestamp: Double = 0
 
     let statusSubmenu: NSMenu = {
-        let menu = NSMenu(title: "录己")
+        let menu = NSMenu(title: "偷记小本本")
         menu.autoenablesItems = false
         return menu
     }()
@@ -763,7 +763,7 @@ struct ChronicleSettings: View {
 
     var body: some View {
         SettingsForm {
-            Section("录己（纯粹给 AI 读的静默底座）") {
+            Section("偷记小本本（给 AI 读的静默记忆底座）") {
                 Text("零主界面、零监控仪表盘：把身体节律、注意力事件与关键帧统一写入本机 SQLite + FTS5（0o600），供你的 DSH、CyberKukuMe 或其他本地 Agent 只读检索。")
                     .font(.callout)
                     .foregroundStyle(.secondary)

@@ -236,4 +236,81 @@ struct WorkspaceClipboardChecks {
         expectEqual(store.entries.count, 1)
         expectEqual(store.entries[0].id, textEntry.id)
     }
+
+    func multiBrowserFusion() throws {
+        let chromeRaw = "1\u{1F}1\u{1F}1\u{1F}Chrome Doc\u{1F}https://developer.apple.com\u{1E}"
+        let edgeRaw = "2\u{1F}1\u{1F}0\u{1F}Edge Portal\u{1F}https://edge.example.com\u{1E}"
+        let safariRaw = "3\u{1F}1\u{1F}0\u{1F}Safari Blog\u{1F}https://webkit.org\u{1E}"
+        let tabs = SwitcherMRUTracker.parseBrowserTabsOutput(chromeRaw, browser: .chrome)
+            + SwitcherMRUTracker.parseBrowserTabsOutput(edgeRaw, browser: .edge)
+            + SwitcherMRUTracker.parseBrowserTabsOutput(safariRaw, browser: .safari)
+
+        let winChrome = SwitcherItem(id: "w1", title: "Chrome", subtitle: "", appName: "Google Chrome", bundleID: SupportedBrowser.chrome.bundleID, displayName: "", kind: .window(pid: 1, windowNumber: 1, bundleID: SupportedBrowser.chrome.bundleID, appName: "Google Chrome", title: "Chrome", displayName: "", isMinimized: false))
+        let winEdge = SwitcherItem(id: "w2", title: "Edge", subtitle: "", appName: "Microsoft Edge", bundleID: SupportedBrowser.edge.bundleID, displayName: "", kind: .window(pid: 2, windowNumber: 2, bundleID: SupportedBrowser.edge.bundleID, appName: "Microsoft Edge", title: "Edge", displayName: "", isMinimized: false))
+        let winSafari = SwitcherItem(id: "w3", title: "Safari", subtitle: "", appName: "Safari", bundleID: SupportedBrowser.safari.bundleID, displayName: "", kind: .window(pid: 3, windowNumber: 3, bundleID: SupportedBrowser.safari.bundleID, appName: "Safari", title: "Safari", displayName: "", isMinimized: false))
+
+        var tracker = SwitcherMRUTracker()
+        tracker.recordChromeTabFocus(key: tabs[1].mruKey, at: 500)
+        tracker.recordChromeTabFocus(key: tabs[2].mruKey, at: 300)
+
+        let merged = tracker.buildOrderedItems(
+            windows: [winChrome, winEdge, winSafari],
+            browserTabs: tabs,
+            enabledBrowsers: [.chrome, .edge, .safari],
+            activeWindowKey: nil,
+            activeBrowserTabKeys: [.chrome: tabs[0].mruKey]
+        )
+        expectEqual(merged.count, 3)
+        expectEqual(merged[0].bundleID, SupportedBrowser.chrome.bundleID)
+        expectEqual(merged[1].bundleID, SupportedBrowser.edge.bundleID)
+        expectEqual(merged[2].bundleID, SupportedBrowser.safari.bundleID)
+        expectTrue(merged[1].subtitle.contains("Edge"))
+        expectTrue(merged[2].subtitle.contains("Safari"))
+
+        // 若 Safari 未返回标签页（如未授权），应保留 Safari 原生窗口而不消失
+        let partial = tracker.buildOrderedItems(
+            windows: [winChrome, winEdge, winSafari],
+            browserTabs: Array(tabs.prefix(2)),
+            enabledBrowsers: [.chrome, .edge, .safari],
+            activeWindowKey: nil,
+            activeBrowserTabKeys: [:]
+        )
+        expectTrue(partial.contains(where: { $0.id == "w3" }))
+    }
+
+    func switcherGestureQuickTap() throws {
+        // 1. 轻按瞬间已松开：零闪烁直接秒切
+        var gm = SwitcherGestureMachine(panelDelaySeconds: 0.12)
+        expectEqual(gm.onTriggerTab(reverse: false, modifierAlreadyReleased: true, at: 1.0), .commitImmediate(reverse: false))
+        expectEqual(gm.state, .idle)
+
+        // 2. 120ms 缓冲期内松开修饰键：不弹面板直接秒切
+        expectEqual(gm.onTriggerTab(reverse: false, modifierAlreadyReleased: false, at: 2.0), .prepareAndArmPanel(reverse: false))
+        expectEqual(gm.state, .armedNoPanel)
+        expectEqual(gm.onModifierReleased(at: 2.06), .commitSelected)
+        expectEqual(gm.state, .idle)
+
+        // 3. 长按超过 120ms：展开面板 -> 再按 Tab 步进 -> 松开提交
+        expectEqual(gm.onTriggerTab(reverse: false, modifierAlreadyReleased: false, at: 3.0), .prepareAndArmPanel(reverse: false))
+        expectEqual(gm.onPanelGraceElapsed(at: 3.13), .showPanelNow)
+        expectEqual(gm.state, .panelHold)
+        expectEqual(gm.onTriggerTab(reverse: false, modifierAlreadyReleased: false, at: 3.20), .step(delta: 1))
+        expectEqual(gm.onModifierReleased(at: 3.30), .commitSelected)
+        expectEqual(gm.state, .idle)
+
+        // 4. 按住后打字进入粘性搜索：松开修饰键绝不自动提交
+        expectEqual(gm.onTriggerTab(reverse: false, modifierAlreadyReleased: false, at: 4.0), .prepareAndArmPanel(reverse: false))
+        expectEqual(gm.onTypeToSearch("f"), .enterSearch(initialText: "f"))
+        expectEqual(gm.state, .stickySearch)
+        expectEqual(gm.onModifierReleased(at: 4.20), .none)
+        expectEqual(gm.state, .stickySearch)
+    }
+
+    func pluginVersionCompare() throws {
+        expectTrue(PluginVersionCompare.isNewer("2.5.1", than: "2.5.0"))
+        expectTrue(PluginVersionCompare.isNewer("1.10.0", than: "1.2.0"))
+        expectTrue(PluginVersionCompare.isNewer("v1.0.1", than: "1.0.0"))
+        expectFalse(PluginVersionCompare.isNewer("2.5.0", than: "2.5.0"))
+        expectFalse(PluginVersionCompare.isNewer("2.4.9", than: "2.5.0"))
+    }
 }

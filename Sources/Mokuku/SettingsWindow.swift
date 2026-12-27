@@ -160,7 +160,7 @@ struct MokukuSettingsView: View {
         case .updates:
             AppUpdateSettingsView(updater: updater)
         case .extensions:
-            ExtensionsSettings(manager: extensions)
+            ExtensionsSettings(manager: extensions, openHostUpdates: host.showUpdateSettings)
         case .configuration(let id):
             if let instance = extensions.active[id] {
                 if let configuration = instance.configuration {
@@ -627,6 +627,14 @@ private struct GestureGuideCard: View {
 
 private struct ExtensionsSettings: View {
     @ObservedObject var manager: ExtensionManager
+    @ObservedObject private var updater: PluginUpdater
+    let openHostUpdates: () -> Void
+
+    init(manager: ExtensionManager, openHostUpdates: @escaping () -> Void) {
+        self.manager = manager
+        self.updater = manager.pluginUpdater
+        self.openHostUpdates = openHostUpdates
+    }
 
     var body: some View {
         SettingsForm {
@@ -640,10 +648,16 @@ private struct ExtensionsSettings: View {
                     .foregroundStyle(.secondary)
                 }
                 ForEach(manager.installedEntries) { entry in
-                    Toggle(isOn: Binding(get: { manager.installed[entry.id] == true }, set: {
-                        manager.setEnabled($0, for: entry.id)
-                    })) { extensionLabel(entry, badge: entry.builtIn ? "内置" : (entry.isExternal ? "本地" : nil)) }
-                    .toggleStyle(.switch)
+                    HStack(spacing: 8) {
+                        Toggle(isOn: Binding(get: { manager.installed[entry.id] == true }, set: {
+                            manager.setEnabled($0, for: entry.id)
+                        })) {
+                            extensionLabel(entry, badge: entry.builtIn ? "内置" : (entry.isExternal ? "本地" : nil))
+                        }
+                        .toggleStyle(.switch)
+
+                        pluginUpdateControl(for: entry)
+                    }
                 }
             }
 
@@ -651,9 +665,12 @@ private struct ExtensionsSettings: View {
                 Section("内置插件（离线可用）") {
                     ForEach(manager.availableBuiltInEntries) { entry in
                         LabeledContent {
-                            Button("启用") { manager.installAndEnable(entry.id) }
-                                .buttonStyle(.borderedProminent)
-                                .accessibilityLabel("启用" + entry.title)
+                            HStack(spacing: 6) {
+                                pluginUpdateControl(for: entry)
+                                Button("启用") { manager.installAndEnable(entry.id) }
+                                    .buttonStyle(.borderedProminent)
+                                    .accessibilityLabel("启用" + entry.title)
+                            }
                         } label: {
                             extensionLabel(entry)
                         }
@@ -661,29 +678,39 @@ private struct ExtensionsSettings: View {
                 }
             }
 
-            Section("本地即插即用插件") {
+            Section("本地即插即用插件（支持单插件原地热更）") {
                 if manager.availableExternalEntries.isEmpty {
-                    Text("将 *.mokukuplugin 放入本地插件目录，无需重编译即可即插即用。")
+                    Text("将 *.mokukuplugin 放入本地插件目录，无需重编译 Mokuku 即可即插即用或单独热更新。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 } else {
                     ForEach(manager.availableExternalEntries) { entry in
                         LabeledContent {
-                            Button("启用") { manager.installAndEnable(entry.id) }
-                                .buttonStyle(.borderedProminent)
-                                .accessibilityLabel("启用" + entry.title)
+                            HStack(spacing: 6) {
+                                pluginUpdateControl(for: entry)
+                                Button("启用") { manager.installAndEnable(entry.id) }
+                                    .buttonStyle(.borderedProminent)
+                                    .accessibilityLabel("启用" + entry.title)
+                            }
                         } label: {
                             extensionLabel(entry, badge: "本地")
                         }
                     }
                 }
-                HStack {
+                HStack(spacing: 8) {
                     Button("扫描本地插件") { manager.reloadExternalPlugins() }
+                    Button("检查插件更新") { manager.checkPluginUpdates() }
+                        .disabled(updater.checking)
                     Button("打开插件目录") {
                         let dir = ExternalPluginLoader.defaultDirectory
                         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
                         NSWorkspace.shared.open(dir)
                     }
+                }
+                if !updater.lastCheckedNotice.isEmpty {
+                    Text(updater.lastCheckedNotice)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
             }
 
@@ -695,7 +722,38 @@ private struct ExtensionsSettings: View {
                     Text("离线模式：内置插件可直接启用；远程插件商店暂不可用。")
                         .foregroundStyle(.secondary)
                 }
-                if manager.catalogStatus == .loaded && manager.remoteCatalogEntries.isEmpty {
+                ForEach(updater.downloadablePlugins) { item in
+                    LabeledContent {
+                        HStack(spacing: 6) {
+                            let phase = updater.phaseByPlugin[item.pluginID] ?? .idle
+                            if phase == .downloading || phase == .installing {
+                                ProgressView().controlSize(.small)
+                            } else {
+                                Button("安装 v\(item.version)") {
+                                    Task { await updater.installOrUpdate(item, manager: manager) }
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .controlSize(.small)
+                            }
+                        }
+                    } label: {
+                        Label {
+                            VStack(alignment: .leading, spacing: 3) {
+                                HStack(spacing: 6) {
+                                    Text(item.title)
+                                    versionPill("v\(item.version)")
+                                }
+                                Text(item.detail).font(.caption).foregroundStyle(.secondary)
+                            }
+                        } icon: {
+                            Image(systemName: item.symbol)
+                                .symbolRenderingMode(.monochrome)
+                                .foregroundStyle(.primary)
+                                .frame(width: 20, height: 20)
+                        }
+                    }
+                }
+                if manager.catalogStatus == .loaded && manager.remoteCatalogEntries.isEmpty && updater.downloadablePlugins.isEmpty {
                     Text(
                         manager.builtInEntries.isEmpty
                             ? "暂无适用于当前版本的插件。"
@@ -719,12 +777,55 @@ private struct ExtensionsSettings: View {
         }
     }
 
+    @ViewBuilder
+    private func pluginUpdateControl(for entry: ExtensionRegistration) -> some View {
+        let phase = updater.phaseByPlugin[entry.id] ?? .idle
+        switch phase {
+        case .downloading, .installing:
+            ProgressView().controlSize(.small)
+        case .succeeded(let message):
+            Text(message)
+                .font(.caption2)
+                .foregroundStyle(.green)
+        case .failed(let reason):
+            Text(reason)
+                .font(.caption2)
+                .foregroundStyle(.red)
+                .lineLimit(1)
+        case .idle, .checking:
+            if let update = updater.availableUpdates[entry.id] {
+                if update.isBuiltInOnly {
+                    Button("新版 v\(update.version)") {
+                        openHostUpdates()
+                    }
+                    .controlSize(.small)
+                } else {
+                    Button("更新 v\(update.version)") {
+                        Task { await updater.installOrUpdate(update, manager: manager) }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                }
+            }
+        }
+    }
+
+    private func versionPill(_ text: String) -> some View {
+        Text(text)
+            .font(.caption2.monospacedDigit())
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 5)
+            .padding(.vertical, 1)
+            .background(Color.primary.opacity(0.05), in: Capsule())
+    }
+
     private func extensionLabel(_ entry: ExtensionRegistration, badge: String? = nil) -> some View {
         let symbol = entry.symbol.isEmpty ? "puzzlepiece.extension" : entry.symbol
         return Label {
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 6) {
                     Text(entry.title)
+                    versionPill("v\(entry.version)")
                     if let badge {
                         Text(badge)
                             .font(.caption2.weight(.medium))

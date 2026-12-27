@@ -6,7 +6,7 @@ import SwiftUI
 @MainActor
 final class WindowWorkspaceExtension: NSObject {
     static let id = "window-workspace"
-    static let title = "窗口与速切"
+    static let title = "切窗不迷路！"
     nonisolated(unsafe) static var disableSystemHooksForTesting = false
 
     let settings: WindowWorkspaceSettings
@@ -19,7 +19,7 @@ final class WindowWorkspaceExtension: NSObject {
         ExtensionRegistration(
             id: id,
             title: title,
-            detail: "四向比例循环缩放、跨屏投递、高频应用一键切换与 ⌥Tab 窗口/Chrome 标签页 MRU 速切。",
+            detail: "四向比例循环缩放、跨屏投递、高频应用一键切换与 ⌘/⌥Tab 窗口/Chrome/Edge/Safari 标签页秒切。",
             symbol: "macwindow.on.rectangle",
             builtIn: true
         ) { context in
@@ -137,7 +137,7 @@ final class WindowWorkspaceExtension: NSObject {
         undoItem.target = self
 
         menu.addItem(.separator())
-        let settingsItem = menu.addItem(withTitle: "窗口与速切设置…", action: #selector(openSettings), keyEquivalent: "")
+        let settingsItem = menu.addItem(withTitle: "切窗不迷路设置…", action: #selector(openSettings), keyEquivalent: "")
         settingsItem.target = self
         return menu
     }

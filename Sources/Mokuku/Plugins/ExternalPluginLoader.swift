@@ -40,9 +40,11 @@ enum ExternalPluginLoader {
 
         let apiVersion: Int
         let id: String
+        let version: String?
         let title: String
         let detail: String?
         let symbol: String?
+        let updateFeedURL: String?
         let menuItems: [MenuItemSpec]?
         let hotkeys: [HotkeyActionSpec]?
         let daemon: DaemonSpec?
@@ -119,7 +121,9 @@ enum ExternalPluginLoader {
                 symbol: (manifest.symbol?.isEmpty == false) ? manifest.symbol! : "puzzlepiece.extension",
                 builtIn: false,
                 isExternal: true,
-                sourcePath: resolvedDir.path
+                sourcePath: resolvedDir.path,
+                version: manifest.version ?? "1.0.0",
+                updateFeedURL: manifest.updateFeedURL
             ) { context in
                 let runner = ExternalPluginRunner(manifest: manifest, pluginDir: resolvedDir, context: context)
                 runner.start()

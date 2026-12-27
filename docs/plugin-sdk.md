@@ -95,3 +95,31 @@ final class DemoPluginModule: MokukuPluginModule {
 - `id` 必须匹配 `^[a-z0-9][a-z0-9._-]{0,63}$`。
 - 相对路径命令必须严格解析在插件目录内，拒绝 `..` 目录穿越。
 - 新发现的外部插件默认**未启用**，需用户在「设置 → 拓展」中手动开启。
+
+---
+
+## 四、单插件独立热更新（无需主程序发版）
+
+外部 `*.mokukuplugin` 在 `manifest.json` 中声明 `version` 与 `updateFeedURL` 即可实现**单插件原地热更新**：
+
+```json
+{
+  "apiVersion": 1,
+  "id": "demo.hello",
+  "version": "1.0.0",
+  "updateFeedURL": "https://example.com/demo-hello/feed.json"
+}
+```
+
+`feed.json` 返回：
+
+```json
+{
+  "version": "1.1.0",
+  "downloadURL": "https://example.com/demo-hello-1.1.0.zip",
+  "sha256": "<64 位小写 SHA256>",
+  "notes": "修复问题"
+}
+```
+
+Mokuku 在「设置 → 拓展」检测到新版本后，会在该插件旁显示 **`更新 v1.1.0`** 小按钮；点击后自动完成下载、SHA256 校验、隔离解压、原子替换（失败自动回滚）与热重载，全程无需重装或重启 Mokuku 主程序。

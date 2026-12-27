@@ -64,6 +64,8 @@ enum CompanionHostChecks {
         try require(InputSensorService.check(), "InputSensorService.check failed")
         let extLoaderValid = try await ExternalPluginLoader.check()
         try require(extLoaderValid, "ExternalPluginLoader.check failed")
+        let pluginUpdaterValid = try await PluginUpdater.check()
+        try require(pluginUpdaterValid, "PluginUpdater.check failed")
         let chronicleValid = await ChronicleStore.check()
         try require(chronicleValid, "ChronicleStore.check failed")
         let memoryValid = await ThreadMemoryStore.check()
@@ -85,9 +87,9 @@ enum CompanionHostChecks {
         try require(discovered.map(\.id) == expectedIDs, "Expected discovered plugins \(expectedIDs), got \(discovered.map(\.id))")
         try require(PostureExtension.registration.builtIn && PostureExtension.registration.symbol == "figure.seated.side")
         try require(MokukuThread.registration.builtIn && MokukuThread.registration.id == "thread" && MokukuThread.registration.title == "刚才干嘛来着？" && MokukuThread.registration.symbol == "sparkles")
-        try require(WindowWorkspaceExtension.registration.builtIn && WindowWorkspaceExtension.registration.id == "window-workspace" && WindowWorkspaceExtension.registration.title == "窗口与速切")
-        try require(ClipboardExtension.registration.builtIn && ClipboardExtension.registration.id == "clipboard-history" && ClipboardExtension.registration.title == "剪贴板")
-        try require(ChronicleExtension.registration.builtIn && ChronicleExtension.registration.id == "chronicle" && ChronicleExtension.registration.symbol == "cylinder.split.1x2")
+        try require(WindowWorkspaceExtension.registration.builtIn && WindowWorkspaceExtension.registration.id == "window-workspace" && WindowWorkspaceExtension.registration.title == "切窗不迷路！")
+        try require(ClipboardExtension.registration.builtIn && ClipboardExtension.registration.id == "clipboard-history" && ClipboardExtension.registration.title == "刚才复制了啥？")
+        try require(ChronicleExtension.registration.builtIn && ChronicleExtension.registration.id == "chronicle" && ChronicleExtension.registration.title == "偷记小本本" && ChronicleExtension.registration.symbol == "cylinder.split.1x2")
 
         let wsSuite = "mokuku.ws.check." + UUID().uuidString
         let wsDefaults = UserDefaults(suiteName: wsSuite)!
@@ -260,12 +262,14 @@ enum CompanionHostChecks {
         if let path = ProcessInfo.processInfo.environment["MOKUKU_V2_RENDER_DIR"] {
             let folder = URL(fileURLWithPath: path, isDirectory: true)
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            offlineHost.extensions.installAndEnable("window-workspace")
             offlineHost.showSettings()
             if let win = offlineHost.settingsWindow {
                 for (page, name, size) in [
                     (CompanionHost.SettingsPage.companion, "mokuku-companion", NSSize(width: 780, height: 640)),
-                    (.extensions, "mokuku-extensions", NSSize(width: 780, height: 760)),
-                    (.configuration("chronicle"), "mokuku-chronicle", NSSize(width: 780, height: 1020))
+                    (.extensions, "mokuku-extensions", NSSize(width: 780, height: 820)),
+                    (.configuration("chronicle"), "mokuku-chronicle", NSSize(width: 780, height: 1020)),
+                    (.configuration("window-workspace"), "mokuku-window-workspace", NSSize(width: 780, height: 920))
                 ] {
                     win.setContentSize(size)
                     offlineHost.settingsPage = page

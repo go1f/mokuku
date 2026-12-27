@@ -42,11 +42,59 @@ final class WindowWorkspaceSettings: ObservableObject {
         }
     }
 
+    @Published var triggerMode: SwitcherTriggerMode {
+        didSet {
+            guard oldValue != triggerMode else { return }
+            defaults.set(triggerMode.rawValue, forKey: Self.keyPrefix + "switcherTriggerMode")
+            onDidChange?()
+        }
+    }
+
     @Published var includeChromeTabs: Bool {
         didSet {
             guard oldValue != includeChromeTabs else { return }
             defaults.set(includeChromeTabs, forKey: Self.keyPrefix + "includeChromeTabs")
             onDidChange?()
+        }
+    }
+
+    @Published var includeEdgeTabs: Bool {
+        didSet {
+            guard oldValue != includeEdgeTabs else { return }
+            defaults.set(includeEdgeTabs, forKey: Self.keyPrefix + "includeEdgeTabs")
+            onDidChange?()
+        }
+    }
+
+    @Published var includeSafariTabs: Bool {
+        didSet {
+            guard oldValue != includeSafariTabs else { return }
+            defaults.set(includeSafariTabs, forKey: Self.keyPrefix + "includeSafariTabs")
+            onDidChange?()
+        }
+    }
+
+    var enabledBrowsers: Set<SupportedBrowser> {
+        var set: Set<SupportedBrowser> = []
+        if includeChromeTabs { set.insert(.chrome) }
+        if includeEdgeTabs { set.insert(.edge) }
+        if includeSafariTabs { set.insert(.safari) }
+        return set
+    }
+
+    func isBrowserEnabled(_ browser: SupportedBrowser) -> Bool {
+        switch browser {
+        case .chrome: return includeChromeTabs
+        case .edge: return includeEdgeTabs
+        case .safari: return includeSafariTabs
+        }
+    }
+
+    func setBrowserEnabled(_ enabled: Bool, for browser: SupportedBrowser) {
+        switch browser {
+        case .chrome: includeChromeTabs = enabled
+        case .edge: includeEdgeTabs = enabled
+        case .safari: includeSafariTabs = enabled
         }
     }
 
@@ -74,10 +122,26 @@ final class WindowWorkspaceSettings: ObservableObject {
         } else {
             switcherEnabled = true
         }
+        if let rawTrigger = defaults.string(forKey: Self.keyPrefix + "switcherTriggerMode"),
+           let parsedTrigger = SwitcherTriggerMode(rawValue: rawTrigger) {
+            triggerMode = parsedTrigger
+        } else {
+            triggerMode = .commandTab
+        }
         if defaults.object(forKey: Self.keyPrefix + "includeChromeTabs") != nil {
             includeChromeTabs = defaults.bool(forKey: Self.keyPrefix + "includeChromeTabs")
         } else {
             includeChromeTabs = true
+        }
+        if defaults.object(forKey: Self.keyPrefix + "includeEdgeTabs") != nil {
+            includeEdgeTabs = defaults.bool(forKey: Self.keyPrefix + "includeEdgeTabs")
+        } else {
+            includeEdgeTabs = true
+        }
+        if defaults.object(forKey: Self.keyPrefix + "includeSafariTabs") != nil {
+            includeSafariTabs = defaults.bool(forKey: Self.keyPrefix + "includeSafariTabs")
+        } else {
+            includeSafariTabs = true
         }
 
         if let data = defaults.data(forKey: Self.keyPrefix + "appToggles"),

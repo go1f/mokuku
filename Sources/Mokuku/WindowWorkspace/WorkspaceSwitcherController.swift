@@ -3,10 +3,24 @@ import CoreGraphics
 import Foundation
 import PostureCore
 
-/// 拦截 `⌥ + Tab` 的底层 CGEventTap，仅在开启速切器且已授辅助功能权限时启用。
+enum SwitcherModifier: Sendable {
+    case command
+    case option
+
+    var cgFlag: CGEventFlags {
+        switch self {
+        case .command: return .maskCommand
+        case .option: return .maskAlternate
+        }
+    }
+}
+
+/// 拦截 `⌘+Tab` / `⌥+Tab` 的底层 CGEventTap：
+/// - 同步追踪每次按键代次（`generation`）的修饰键松开状态，确保「无脑轻按一次」在主线程切窗时零延迟、零面板闪烁秒切；
+/// - 仅在开启速切器且已授辅助功能权限时启用。
 final class OptionTabEventTap: @unchecked Sendable {
-    var onOptionTab: ((Bool) -> Void)?
-    var onOptionReleased: (() -> Void)?
+    var onTriggerTab: ((Bool, UInt64, SwitcherModifier) -> Void)?
+    var onModifierReleased: ((UInt64) -> Void)?
     var onNavigationKey: ((UInt16, Bool) -> Bool)? // (keyCode, isShift) -> 是否消费
     var onTypeToSearch: ((String) -> Void)?
 
@@ -16,6 +30,11 @@ final class OptionTabEventTap: @unchecked Sendable {
     private var _isSuspended = false
     private var _isPanelOpen = false
     private var _isHoldMode = false
+    private var _triggerMode: SwitcherTriggerMode = .commandTab
+    private var _holdSessionActive = false
+    private var _activeModifier: SwitcherModifier = .command
+    private var _generation: UInt64 = 0
+    private var _releasedGenerations: Set<UInt64> = []
 
     func setSuspended(_ suspended: Bool) {
         stateLock.lock()
@@ -23,11 +42,29 @@ final class OptionTabEventTap: @unchecked Sendable {
         stateLock.unlock()
     }
 
+    func setTriggerMode(_ mode: SwitcherTriggerMode) {
+        stateLock.lock()
+        _triggerMode = mode
+        stateLock.unlock()
+    }
+
     func setPanelState(open: Bool, holdMode: Bool) {
         stateLock.lock()
         _isPanelOpen = open
         _isHoldMode = holdMode
+        if !open {
+            _holdSessionActive = false
+        }
         stateLock.unlock()
+    }
+
+    func isGenerationReleased(_ generation: UInt64, modifier: SwitcherModifier) -> Bool {
+        stateLock.lock()
+        let recorded = _releasedGenerations.contains(generation)
+        stateLock.unlock()
+        if recorded { return true }
+        let liveFlags = CGEventSource.flagsState(.hidSystemState)
+        return !liveFlags.contains(modifier.cgFlag)
     }
 
     var isRunning: Bool {
@@ -73,6 +110,26 @@ final class OptionTabEventTap: @unchecked Sendable {
         }
         eventTap = nil
         runLoopSource = nil
+        stateLock.lock()
+        _holdSessionActive = false
+        stateLock.unlock()
+    }
+
+    private func matchedModifier(for flags: CGEventFlags, mode: SwitcherTriggerMode) -> SwitcherModifier? {
+        let hasCmd = flags.contains(.maskCommand)
+        let hasOpt = flags.contains(.maskAlternate)
+        let hasCtrl = flags.contains(.maskControl)
+        guard !hasCtrl else { return nil }
+        switch mode {
+        case .commandTab:
+            return (hasCmd && !hasOpt) ? .command : nil
+        case .optionTab:
+            return (hasOpt && !hasCmd) ? .option : nil
+        case .both:
+            if hasCmd && !hasOpt { return .command }
+            if hasOpt && !hasCmd { return .option }
+            return nil
+        }
     }
 
     private func handle(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
@@ -87,15 +144,26 @@ final class OptionTabEventTap: @unchecked Sendable {
         let suspended = _isSuspended
         let panelOpen = _isPanelOpen
         let holdMode = _isHoldMode
+        let mode = _triggerMode
+        let sessionActive = _holdSessionActive
+        let activeMod = _activeModifier
+        let currentGen = _generation
         stateLock.unlock()
 
         if suspended { return Unmanaged.passUnretained(event) }
 
         if type == .flagsChanged {
-            let flags = event.flags
-            if panelOpen && holdMode && !flags.contains(.maskAlternate) {
+            if sessionActive && !event.flags.contains(activeMod.cgFlag) {
+                stateLock.lock()
+                _holdSessionActive = false
+                _releasedGenerations.insert(currentGen)
+                if _releasedGenerations.count > 64 {
+                    _releasedGenerations.removeAll(keepingCapacity: true)
+                    _releasedGenerations.insert(currentGen)
+                }
+                stateLock.unlock()
                 DispatchQueue.main.async { [weak self] in
-                    self?.onOptionReleased?()
+                    self?.onModifierReleased?(currentGen)
                 }
             }
             return Unmanaged.passUnretained(event)
@@ -105,19 +173,29 @@ final class OptionTabEventTap: @unchecked Sendable {
 
         let keyCode = UInt16(event.getIntegerValueField(.keyboardEventKeycode))
         let flags = event.flags
-        let hasOption = flags.contains(.maskAlternate)
         let hasShift = flags.contains(.maskShift)
         let hasCommandOrControl = flags.contains(.maskCommand) || flags.contains(.maskControl)
 
-        // 呼出或步进：`⌥ + Tab` / `⌥ + ⇧ + Tab`
-        if keyCode == 48 && hasOption && !hasCommandOrControl {
+        if keyCode == 48, let mod = matchedModifier(for: flags, mode: mode) {
+            stateLock.lock()
+            let gen: UInt64
+            if _holdSessionActive && _activeModifier == mod {
+                gen = _generation
+            } else {
+                _generation &+= 1
+                gen = _generation
+                _holdSessionActive = true
+                _activeModifier = mod
+                _releasedGenerations.remove(gen)
+            }
+            stateLock.unlock()
             DispatchQueue.main.async { [weak self] in
-                self?.onOptionTab?(hasShift)
+                self?.onTriggerTab?(hasShift, gen, mod)
             }
             return nil
         }
 
-        // 仅在「按住 ⌥」未进入搜索输入框时拦截方向键、Esc、Return 及首字符切搜索态。
+        // 仅在「按住修饰键」未进入搜索输入框时拦截方向键、Esc、Return 及首字符切搜索态。
         if panelOpen && holdMode {
             if keyCode == 53 || keyCode == 36 || keyCode == 125 || keyCode == 126 {
                 DispatchQueue.main.async { [weak self] in
@@ -139,34 +217,52 @@ final class OptionTabEventTap: @unchecked Sendable {
     }
 }
 
-/// 窗口级 MRU 速切器主控（融合 Chrome 最近访问标签页，支持按住 ⌥ 连按 Tab 或直接打字粘性搜索）。
+/// 窗口级 MRU 速切器主控（融合 Chrome / Edge / Safari 最近访问标签页，支持 `⌘Tab` / `⌥Tab` 轻按秒切与长按选窗）。
 @MainActor
 final class WorkspaceSwitcherController: ObservableObject {
     @Published private(set) var allItems: [SwitcherItem] = []
     @Published private(set) var filteredItems: [SwitcherItem] = []
     @Published var selectedIndex: Int = 0
+    @Published var hoveredIndex: Int? = nil
+    @Published private(set) var keyboardScrollToken: Int = 0
     @Published var query: String = "" {
         didSet {
             if oldValue != query { applyFilter(resetSelection: true) }
         }
     }
     @Published var isSearchActive: Bool = false
-    @Published private(set) var chromeStatus: ChromeAutomationStatus = .idle
+    @Published private(set) var browserStatuses: [SupportedBrowser: BrowserAutomationStatus] = [:]
+
+    var chromeStatus: BrowserAutomationStatus {
+        browserStatuses[.chrome] ?? browserBridge.status(for: .chrome)
+    }
+
+    var triggerBadge: String {
+        settings.triggerMode.badge
+    }
 
     private let settings: WindowWorkspaceSettings
     private let axController: WindowAXController
     private weak var chronicleBus: ChronicleBus?
-    let chromeBridge = ChromeTabBridge()
+    let browserBridge = BrowserTabBridge()
+    var chromeBridge: BrowserTabBridge { browserBridge }
     private let eventTap = OptionTabEventTap()
     private var mruTracker = SwitcherMRUTracker(maxEntries: 300)
+    private var gesture = SwitcherGestureMachine(panelDelaySeconds: 0.12)
     private var panelController: WorkspaceSwitcherPanelController?
+    private var panelRevealWorkItem: DispatchWorkItem?
     private var workspaceObserver: NSObjectProtocol?
     private var pollTimer: Timer?
     private var suspensionToken: UUID?
+    private var activeGeneration: UInt64 = 0
+    private var activeModifier: SwitcherModifier = .command
     private var isOpen = false
+    private var isPanelShown = false
     private var isHoldMode = false
+    private var openPointerLocation: CGPoint = .zero
+    private var pointerMovedSinceOpen = false
     private var lastTrackedWindowKey: String?
-    private var lastTrackedChromeTabKey: String?
+    private var lastTrackedBrowserTabKeys: [SupportedBrowser: String] = [:]
     private var isStarted = false
 
     init(settings: WindowWorkspaceSettings, axController: WindowAXController, chronicleBus: ChronicleBus? = nil) {
@@ -174,6 +270,7 @@ final class WorkspaceSwitcherController: ObservableObject {
         self.axController = axController
         self.chronicleBus = chronicleBus
         self.panelController = WorkspaceSwitcherPanelController(controller: self)
+        self.browserStatuses = browserBridge.allStatuses()
         bindEventTap()
     }
 
@@ -197,7 +294,6 @@ final class WorkspaceSwitcherController: ObservableObject {
             }
         }
 
-        // 低频轮询前台窗口标题/窗口变更与 Chrome 活动标签，保持 MRU 精确新鲜。
         pollTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 self?.sampleCurrentFocus()
@@ -209,6 +305,7 @@ final class WorkspaceSwitcherController: ObservableObject {
     }
 
     func syncEventTapState() {
+        eventTap.setTriggerMode(settings.triggerMode)
         guard !WindowWorkspaceExtension.disableSystemHooksForTesting else {
             eventTap.stop()
             return
@@ -221,14 +318,16 @@ final class WorkspaceSwitcherController: ObservableObject {
             eventTap.stop()
             close()
         }
-        if !settings.includeChromeTabs {
-            chromeBridge.clearCache()
-            chromeStatus = .idle
+        for browser in SupportedBrowser.allCases where !settings.isBrowserEnabled(browser) {
+            browserBridge.clearCache(for: browser)
         }
+        browserStatuses = browserBridge.allStatuses()
     }
 
     func stop() {
         isStarted = false
+        panelRevealWorkItem?.cancel()
+        panelRevealWorkItem = nil
         eventTap.stop()
         pollTimer?.invalidate()
         pollTimer = nil
@@ -243,17 +342,40 @@ final class WorkspaceSwitcherController: ObservableObject {
         close()
     }
 
-    func probeChromeAutomation() {
-        chromeBridge.refresh { [weak self] tabs, activeKey, status in
+    func authorizeBrowser(_ browser: SupportedBrowser) {
+        browserBridge.requestAuthorizationAndRefresh(for: browser) { [weak self] _, activeKey, status in
             Task { @MainActor in
                 guard let self else { return }
-                self.chromeStatus = status
-                if let activeKey, activeKey != self.lastTrackedChromeTabKey {
-                    self.lastTrackedChromeTabKey = activeKey
+                self.browserStatuses[browser] = status
+                if let activeKey, activeKey != self.lastTrackedBrowserTabKeys[browser] {
+                    self.lastTrackedBrowserTabKeys[browser] = activeKey
                     self.mruTracker.recordChromeTabFocus(key: activeKey, at: Date().timeIntervalSinceReferenceDate)
                 }
-                if self.isOpen {
-                    self.rebuildList(preserveSelection: true, overrideTabs: tabs, overrideActiveTabKey: activeKey)
+                if self.isPanelShown {
+                    self.rebuildList(preserveSelection: true)
+                }
+            }
+        }
+    }
+
+    func probeChromeAutomation() {
+        authorizeBrowser(.chrome)
+    }
+
+    func refreshEnabledBrowsers() {
+        let enabled = settings.enabledBrowsers
+        guard !enabled.isEmpty else { return }
+        browserBridge.refreshAll(enabledBrowsers: enabled) { [weak self] _, activeKeys, statuses in
+            Task { @MainActor in
+                guard let self else { return }
+                self.browserStatuses = statuses
+                let now = Date().timeIntervalSinceReferenceDate
+                for (browser, key) in activeKeys where key != self.lastTrackedBrowserTabKeys[browser] {
+                    self.lastTrackedBrowserTabKeys[browser] = key
+                    self.mruTracker.recordChromeTabFocus(key: key, at: now)
+                }
+                if self.isPanelShown {
+                    self.rebuildList(preserveSelection: true)
                 }
             }
         }
@@ -261,50 +383,161 @@ final class WorkspaceSwitcherController: ObservableObject {
 
     /// 菜单或手动触发打开（直接进入搜索模式）。
     func openInteractive() {
+        panelRevealWorkItem?.cancel()
+        panelRevealWorkItem = nil
         sampleCurrentFocus()
         isOpen = true
+        isPanelShown = true
         isHoldMode = false
         isSearchActive = true
+        hoveredIndex = nil
+        openPointerLocation = NSEvent.mouseLocation
+        pointerMovedSinceOpen = false
+        gesture.enterStickySearchDirectly()
         query = ""
-        rebuildList(preserveSelection: false, overrideTabs: nil, overrideActiveTabKey: nil)
+        rebuildList(preserveSelection: false)
+        keyboardScrollToken &+= 1
         eventTap.setPanelState(open: true, holdMode: false)
         panelController?.show(activateForTyping: true)
-        if settings.includeChromeTabs {
-            probeChromeAutomation()
-        }
+        refreshEnabledBrowsers()
     }
 
-    func handleOptionTab(reverse: Bool) {
-        if !isOpen {
+    func handleTriggerTab(reverse: Bool, generation: UInt64, modifier: SwitcherModifier) {
+        let now = ProcessInfo.processInfo.systemUptime
+        let isNewSession = (generation != activeGeneration) || (!isOpen && gesture.state == .idle)
+        if isNewSession {
+            activeGeneration = generation
+            activeModifier = modifier
             sampleCurrentFocus()
-            isOpen = true
-            isHoldMode = true
             isSearchActive = false
+            hoveredIndex = nil
+            openPointerLocation = NSEvent.mouseLocation
+            pointerMovedSinceOpen = false
             query = ""
-            rebuildList(preserveSelection: false, overrideTabs: nil, overrideActiveTabKey: nil)
+            rebuildList(preserveSelection: false)
             if reverse && filteredItems.count > 1 {
                 selectedIndex = filteredItems.count - 1
             }
+        }
+
+        let alreadyReleased = eventTap.isGenerationReleased(generation, modifier: modifier)
+        let action = gesture.onTriggerTab(
+            reverse: reverse,
+            modifierAlreadyReleased: alreadyReleased,
+            at: now
+        )
+
+        switch action {
+        case .commitImmediate:
+            panelRevealWorkItem?.cancel()
+            panelRevealWorkItem = nil
+            commitSelection(at: selectedIndex)
+
+        case .prepareAndArmPanel:
+            isOpen = true
+            isPanelShown = false
+            isHoldMode = true
             eventTap.setPanelState(open: true, holdMode: true)
-            panelController?.show(activateForTyping: false)
-            if settings.includeChromeTabs {
-                probeChromeAutomation()
+            refreshEnabledBrowsers()
+            schedulePanelReveal(for: generation, modifier: modifier)
+
+        case .step(let delta):
+            panelRevealWorkItem?.cancel()
+            panelRevealWorkItem = nil
+            if !isPanelShown {
+                revealPanelNow()
             }
-        } else {
-            stepSelection(delta: reverse ? -1 : 1)
+            stepSelection(delta: delta)
+
+        case .showPanelNow:
+            revealPanelNow()
+
+        case .commitSelected:
+            commitSelection()
+
+        case .enterSearch(let initialText):
+            enterSearchMode(initialText: initialText)
+
+        case .none:
+            break
         }
     }
 
+    private func schedulePanelReveal(for generation: UInt64, modifier: SwitcherModifier) {
+        panelRevealWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            Task { @MainActor in
+                guard let self, self.activeGeneration == generation, self.isOpen, self.isHoldMode else { return }
+                if self.eventTap.isGenerationReleased(generation, modifier: modifier) {
+                    self.gesture.reset()
+                    self.commitSelection(at: self.selectedIndex)
+                    return
+                }
+                let action = self.gesture.onPanelGraceElapsed(at: ProcessInfo.processInfo.systemUptime)
+                if action == .showPanelNow {
+                    self.revealPanelNow()
+                }
+            }
+        }
+        panelRevealWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + gesture.panelDelaySeconds, execute: work)
+    }
+
+    private func revealPanelNow() {
+        isPanelShown = true
+        openPointerLocation = NSEvent.mouseLocation
+        pointerMovedSinceOpen = false
+        keyboardScrollToken &+= 1
+        panelController?.show(activateForTyping: false)
+    }
+
+    func handleModifierReleased(generation: UInt64) {
+        guard generation == activeGeneration else { return }
+        panelRevealWorkItem?.cancel()
+        panelRevealWorkItem = nil
+        let action = gesture.onModifierReleased(at: ProcessInfo.processInfo.systemUptime)
+        if action == .commitSelected {
+            commitSelection()
+        }
+    }
+
+    /// 键盘导航步进：仅此方法递增 `keyboardScrollToken`，保证鼠标滑过绝不触发 runaway scroll！
     func stepSelection(delta: Int) {
         guard !filteredItems.isEmpty else { return }
         let count = filteredItems.count
         selectedIndex = (selectedIndex + delta + count) % count
+        hoveredIndex = nil
+        keyboardScrollToken &+= 1
+    }
+
+    /// 鼠标悬停处理：只有指针真实位移 ≥ 6pt 后才高亮跟随，且绝不触碰 `keyboardScrollToken`！
+    func handleRowHover(index: Int, hovering: Bool) {
+        guard isPanelShown, hovering, index >= 0, index < filteredItems.count else {
+            if !hovering && hoveredIndex == index {
+                hoveredIndex = nil
+            }
+            return
+        }
+        let loc = NSEvent.mouseLocation
+        if !pointerMovedSinceOpen {
+            let moved = hypot(loc.x - openPointerLocation.x, loc.y - openPointerLocation.y)
+            guard moved >= 6 else { return }
+            pointerMovedSinceOpen = true
+        }
+        hoveredIndex = index
+        if selectedIndex != index {
+            selectedIndex = index
+        }
     }
 
     func enterSearchMode(initialText: String = "") {
         guard isOpen else { return }
+        panelRevealWorkItem?.cancel()
+        panelRevealWorkItem = nil
+        _ = gesture.onTypeToSearch(initialText)
         isHoldMode = false
         isSearchActive = true
+        isPanelShown = true
         if !initialText.isEmpty {
             query += initialText
         }
@@ -313,6 +546,8 @@ final class WorkspaceSwitcherController: ObservableObject {
     }
 
     func commitSelection(at index: Int? = nil) {
+        panelRevealWorkItem?.cancel()
+        panelRevealWorkItem = nil
         let targetIndex = index ?? selectedIndex
         guard targetIndex >= 0, targetIndex < filteredItems.count else {
             close()
@@ -331,48 +566,59 @@ final class WorkspaceSwitcherController: ObservableObject {
                 domain: "attention",
                 kind: "switcher_jump",
                 appBundle: "com.kojyufu.mokuku",
-                appName: "窗口与速切",
+                appName: "切窗不迷路！",
                 title: title
             ))
-        case let .chromeTab(windowID, tabIndex, _, url, _, _):
-            let key = "chrome:\(windowID):\(url)"
+        case let .chromeTab(windowID, tabIndex, _, url, _, _, browser):
+            let key = "\(browser.rawValue):\(windowID):\(url)"
             mruTracker.recordChromeTabFocus(key: key, at: now)
-            lastTrackedChromeTabKey = key
-            chromeBridge.activateTab(windowID: windowID, tabIndex: tabIndex)
+            lastTrackedBrowserTabKeys[browser] = key
+            browserBridge.activateTab(browser: browser, windowID: windowID, tabIndex: tabIndex)
             chronicleBus?.emit(ChronicleIncomingEvent(
                 domain: "attention",
                 kind: "switcher_jump",
-                appBundle: SwitcherMRUTracker.chromeBundleID,
-                appName: "Chrome Tab",
+                appBundle: browser.bundleID,
+                appName: "\(browser.displayName) Tab",
                 title: item.title
             ))
         }
     }
 
     func close() {
+        panelRevealWorkItem?.cancel()
+        panelRevealWorkItem = nil
         isOpen = false
+        isPanelShown = false
         isHoldMode = false
         isSearchActive = false
+        hoveredIndex = nil
+        pointerMovedSinceOpen = false
         query = ""
+        gesture.reset()
         eventTap.setPanelState(open: false, holdMode: false)
         panelController?.hide()
     }
 
     private func bindEventTap() {
-        eventTap.onOptionTab = { [weak self] reverse in
-            self?.handleOptionTab(reverse: reverse)
+        eventTap.onTriggerTab = { [weak self] reverse, generation, modifier in
+            self?.handleTriggerTab(reverse: reverse, generation: generation, modifier: modifier)
         }
-        eventTap.onOptionReleased = { [weak self] in
-            guard let self, self.isOpen, self.isHoldMode else { return }
-            self.commitSelection()
+        eventTap.onModifierReleased = { [weak self] generation in
+            self?.handleModifierReleased(generation: generation)
         }
         eventTap.onNavigationKey = { [weak self] keyCode, _ in
             guard let self, self.isOpen else { return false }
             switch keyCode {
             case 53: self.close(); return true
             case 36: self.commitSelection(); return true
-            case 125: self.stepSelection(delta: 1); return true
-            case 126: self.stepSelection(delta: -1); return true
+            case 125:
+                if !self.isPanelShown { self.revealPanelNow() }
+                self.stepSelection(delta: 1)
+                return true
+            case 126:
+                if !self.isPanelShown { self.revealPanelNow() }
+                self.stepSelection(delta: -1)
+                return true
             default: return false
             }
         }
@@ -383,12 +629,22 @@ final class WorkspaceSwitcherController: ObservableObject {
 
     private func handleAppActivated(_ notification: Notification) {
         sampleCurrentFocus()
-        guard settings.includeChromeTabs,
-              let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
-              app.bundleIdentifier == SwitcherMRUTracker.chromeBundleID else {
+        guard let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+              let bundleID = app.bundleIdentifier,
+              let browser = SupportedBrowser.allCases.first(where: { $0.bundleID == bundleID }),
+              settings.isBrowserEnabled(browser) else {
             return
         }
-        probeChromeAutomation()
+        browserBridge.refresh(for: browser) { [weak self] _, activeKey, status in
+            Task { @MainActor in
+                guard let self else { return }
+                self.browserStatuses[browser] = status
+                if let activeKey, activeKey != self.lastTrackedBrowserTabKeys[browser] {
+                    self.lastTrackedBrowserTabKeys[browser] = activeKey
+                    self.mruTracker.recordChromeTabFocus(key: activeKey, at: Date().timeIntervalSinceReferenceDate)
+                }
+            }
+        }
     }
 
     private func sampleCurrentFocus() {
@@ -402,13 +658,15 @@ final class WorkspaceSwitcherController: ObservableObject {
             lastTrackedWindowKey = winKey
             mruTracker.recordWindowFocus(key: winKey, at: now)
         }
-        if settings.includeChromeTabs && front.bundleIdentifier == SwitcherMRUTracker.chromeBundleID {
-            chromeBridge.refresh { [weak self] _, activeKey, status in
+        if let bundleID = front.bundleIdentifier,
+           let browser = SupportedBrowser.allCases.first(where: { $0.bundleID == bundleID }),
+           settings.isBrowserEnabled(browser) {
+            browserBridge.refresh(for: browser) { [weak self] _, activeKey, status in
                 Task { @MainActor in
                     guard let self else { return }
-                    self.chromeStatus = status
-                    if let activeKey, activeKey != self.lastTrackedChromeTabKey {
-                        self.lastTrackedChromeTabKey = activeKey
+                    self.browserStatuses[browser] = status
+                    if let activeKey, activeKey != self.lastTrackedBrowserTabKeys[browser] {
+                        self.lastTrackedBrowserTabKeys[browser] = activeKey
                         self.mruTracker.recordChromeTabFocus(key: activeKey, at: Date().timeIntervalSinceReferenceDate)
                     }
                 }
@@ -416,18 +674,24 @@ final class WorkspaceSwitcherController: ObservableObject {
         }
     }
 
-    private func rebuildList(preserveSelection: Bool, overrideTabs: [ChromeTabRecord]?, overrideActiveTabKey: String?) {
+    private func rebuildList(preserveSelection: Bool) {
         let windows = axController.enumerateWindows()
-        let tabs = settings.includeChromeTabs ? (overrideTabs ?? chromeBridge.cachedTabs) : []
-        let activeTabKey = settings.includeChromeTabs ? (overrideActiveTabKey ?? chromeBridge.activeTabKey ?? lastTrackedChromeTabKey) : nil
+        let enabled = settings.enabledBrowsers
+        let tabs = enabled.isEmpty ? [] : browserBridge.cachedTabs
+        var activeTabs: [SupportedBrowser: String] = [:]
+        for browser in enabled {
+            if let key = browserBridge.activeTabKey(for: browser) ?? lastTrackedBrowserTabKeys[browser] {
+                activeTabs[browser] = key
+            }
+        }
         let activeWindowKey = axController.currentFocusedWindowKey() ?? lastTrackedWindowKey
 
         allItems = mruTracker.buildOrderedItems(
             windows: windows,
-            chromeTabs: tabs,
-            includeChromeTabs: settings.includeChromeTabs,
+            browserTabs: tabs,
+            enabledBrowsers: enabled,
             activeWindowKey: activeWindowKey,
-            activeChromeTabKey: activeTabKey
+            activeBrowserTabKeys: activeTabs
         )
         applyFilter(resetSelection: !preserveSelection)
     }
@@ -441,6 +705,7 @@ final class WorkspaceSwitcherController: ObservableObject {
             selectedIndex = trimmed.isEmpty
                 ? SwitcherMRUTracker.initialSelectionIndex(itemCount: filteredItems.count)
                 : 0
+            keyboardScrollToken &+= 1
         } else {
             selectedIndex = min(selectedIndex, filteredItems.count - 1)
         }

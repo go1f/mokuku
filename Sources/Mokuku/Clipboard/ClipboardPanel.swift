@@ -264,9 +264,7 @@ private struct ClipboardPanelView: View {
                     }
                     .onChange(of: controller.selectedIndex) { _, idx in
                         guard idx >= 0, idx < controller.filteredEntries.count else { return }
-                        withAnimation(.easeOut(duration: 0.08)) {
-                            proxy.scrollTo(controller.filteredEntries[idx].id, anchor: .center)
-                        }
+                        proxy.scrollTo(controller.filteredEntries[idx].id)
                     }
                 }
             }
