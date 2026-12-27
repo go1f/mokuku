@@ -31,19 +31,31 @@ struct ExtensionContext {
     let openSettings: () -> Void
     let restoringAtLaunch: Bool
     let presence: CompanionPresenceHub
+    let lifecycle: SystemLifecycleService
+    let vision: VisionSensorService
+    let workspace: WorkspaceSensorService
+    let chronicleBus: ChronicleBus
 
     init(
         companion: CompanionStage?,
         bubbles: BubbleOutput,
         openSettings: @escaping () -> Void,
         restoringAtLaunch: Bool,
-        presence: CompanionPresenceHub? = nil
+        presence: CompanionPresenceHub? = nil,
+        lifecycle: SystemLifecycleService? = nil,
+        vision: VisionSensorService? = nil,
+        workspace: WorkspaceSensorService? = nil,
+        chronicleBus: ChronicleBus? = nil
     ) {
         self.companion = companion
         self.bubbles = bubbles
         self.openSettings = openSettings
         self.restoringAtLaunch = restoringAtLaunch
         self.presence = presence ?? CompanionPresenceHub()
+        self.lifecycle = lifecycle ?? SystemLifecycleService(observeSystem: false)
+        self.vision = vision ?? VisionSensorService()
+        self.workspace = workspace ?? WorkspaceSensorService()
+        self.chronicleBus = chronicleBus ?? ChronicleBus()
     }
 }
 
@@ -121,6 +133,10 @@ final class ExtensionManager: ObservableObject {
     private let defaults: UserDefaults
     private let bubbles: BubbleHub
     let presence: CompanionPresenceHub
+    let lifecycle: SystemLifecycleService
+    let vision: VisionSensorService
+    let workspace: WorkspaceSensorService
+    let chronicleBus: ChronicleBus
     private var catalogTask: Task<Void, Never>?
     private let fetchCatalog: @Sendable () async throws -> ExtensionCatalog
     weak var companion: CompanionStage?
@@ -135,11 +151,19 @@ final class ExtensionManager: ObservableObject {
 
     init(registrations: [ExtensionRegistration], defaults: UserDefaults, bubbles: BubbleHub,
          presence: CompanionPresenceHub? = nil,
+         lifecycle: SystemLifecycleService? = nil,
+         vision: VisionSensorService? = nil,
+         workspace: WorkspaceSensorService? = nil,
+         chronicleBus: ChronicleBus? = nil,
          fetchCatalog: @escaping @Sendable () async throws -> ExtensionCatalog = { try await ExtensionCatalog.fetch() }) {
         self.registrations = registrations
         self.defaults = defaults
         self.bubbles = bubbles
         self.presence = presence ?? CompanionPresenceHub(defaults: defaults)
+        self.lifecycle = lifecycle ?? SystemLifecycleService(observeSystem: false)
+        self.vision = vision ?? VisionSensorService()
+        self.workspace = workspace ?? WorkspaceSensorService()
+        self.chronicleBus = chronicleBus ?? ChronicleBus()
         self.fetchCatalog = fetchCatalog
         installed = defaults.dictionary(forKey: Self.preferenceKey) as? [String: Bool] ?? [:]
     }
@@ -210,7 +234,8 @@ final class ExtensionManager: ObservableObject {
         let output = bubbles.open(entry.id)
         var extensionInstance = entry.activate(ExtensionContext(
             companion: companion, bubbles: output, openSettings: { [weak self] in self?.openSettings(entry.id) },
-            restoringAtLaunch: restoringAtLaunch, presence: presence))
+            restoringAtLaunch: restoringAtLaunch, presence: presence,
+            lifecycle: lifecycle, vision: vision, workspace: workspace, chronicleBus: chronicleBus))
         let stop = extensionInstance.stop
         extensionInstance.stop = { output.close(); stop() }
         active[entry.id] = extensionInstance

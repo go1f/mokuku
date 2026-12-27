@@ -26,6 +26,9 @@ final class MokukuThread: NSObject, ObservableObject, NSMenuDelegate {
                 companion: context.companion,
                 bubbles: context.bubbles,
                 presence: context.presence,
+                workspace: context.workspace,
+                lifecycle: context.lifecycle,
+                chronicleBus: context.chronicleBus,
                 openSettings: context.openSettings,
                 memoryStorageURL: testDir?.appendingPathComponent("thread-memory.json"),
                 telemetryStorageURL: testDir?.appendingPathComponent("experience-telemetry.json"),
@@ -53,7 +56,10 @@ final class MokukuThread: NSObject, ObservableObject, NSMenuDelegate {
     private let useKeychain: Bool
 
     let engine = ContextEngine()
-    private let eventSource = ContextEventSource()
+    private let workspaceService: WorkspaceSensorService
+    private let ownsWorkspaceService: Bool
+    private let lifecycleService: SystemLifecycleService?
+    private weak var chronicleBus: ChronicleBus?
     let semantic = SemanticWorker()
     private let router = DisplayRouter()
     private let canvas = OrbitCanvasController()
@@ -107,7 +113,7 @@ final class MokukuThread: NSObject, ObservableObject, NSMenuDelegate {
             diagnostics.stop()
             defaults.set(titles, forKey: "thread.titles")
             trusted = titles && AXIsProcessTrusted()
-            eventSource.setTitlesEnabled(titles)
+            workspaceService.update(consumerID: "thread", titlesEnabled: titles)
             clear()
         }
     }
@@ -204,6 +210,9 @@ final class MokukuThread: NSObject, ObservableObject, NSMenuDelegate {
         companion: CompanionStage? = nil,
         bubbles: BubbleOutput? = nil,
         presence: CompanionPresenceHub? = nil,
+        workspace: WorkspaceSensorService? = nil,
+        lifecycle: SystemLifecycleService? = nil,
+        chronicleBus: ChronicleBus? = nil,
         defaults: UserDefaults = .standard,
         openSettings: @escaping () -> Void = {},
         coveredDisplays: @escaping @MainActor () -> Set<CGDirectDisplayID> = { PetFullscreenMonitor.coveredDisplays() },
@@ -215,6 +224,10 @@ final class MokukuThread: NSObject, ObservableObject, NSMenuDelegate {
         self.companion = companion
         self.bubbles = bubbles
         self.presence = presence ?? CompanionPresenceHub(defaults: defaults)
+        self.workspaceService = workspace ?? WorkspaceSensorService()
+        self.ownsWorkspaceService = (workspace == nil)
+        self.lifecycleService = lifecycle
+        self.chronicleBus = chronicleBus
         self.memoryStore = ThreadMemoryStore(storageURL: memoryStorageURL)
         self.telemetryStore = ExperienceTelemetryStore(storageURL: telemetryStorageURL)
         self.attentionLedger = AttentionLedger(storageURL: attentionStorageURL)
@@ -275,12 +288,10 @@ final class MokukuThread: NSObject, ObservableObject, NSMenuDelegate {
         installObservers()
         rebuildStatusSubmenu()
 
-        eventSource.start(titlesEnabled: titles) { [weak self] signal in
-            Task { @MainActor [weak self] in
-                self?.handleContextSignal(signal)
-            }
+        workspaceService.setObserver(id: "thread") { [weak self] obs in
+            self?.handleContextSignal(obs.signal)
         }
-        syncFrontmostTargetApp(trigger: .activation)
+        workspaceService.acquire(consumerID: "thread", titlesEnabled: titles)
 
         loopTask = Task { [weak self] in
             while !Task.isCancelled {
@@ -301,7 +312,11 @@ final class MokukuThread: NSObject, ObservableObject, NSMenuDelegate {
         fatigueBubbleClearTask?.cancel(); fatigueBubbleClearTask = nil
         loopTask?.cancel(); loopTask = nil
         modelTestTask?.cancel(); modelTestTask = nil
-        eventSource.stop()
+        workspaceService.setObserver(id: "thread", handler: nil)
+        workspaceService.release(consumerID: "thread")
+        if ownsWorkspaceService {
+            workspaceService.shutdown()
+        }
 
         presence.setEventHandler(id: "thread.main", handler: nil)
         presence.setBrainConnected(false)
@@ -792,12 +807,14 @@ final class MokukuThread: NSObject, ObservableObject, NSMenuDelegate {
             return
         }
 
-        let idle = [
-            CGEventType.mouseMoved, .keyDown, .scrollWheel,
-            .leftMouseDown, .leftMouseDragged, .rightMouseDown
-        ]
-        .map { CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: $0) }
-        .min() ?? 0
+        let idle = lifecycleService?.currentIdleSeconds() ?? (
+            [
+                CGEventType.mouseMoved, .keyDown, .scrollWheel,
+                .leftMouseDown, .leftMouseDragged, .rightMouseDown
+            ]
+            .map { CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: $0) }
+            .min() ?? 0
+        )
 
         if idle >= 120 {
             if !idleHidden {
@@ -852,8 +869,8 @@ final class MokukuThread: NSObject, ObservableObject, NSMenuDelegate {
                 clear()
                 return
             }
-            eventSource.setTitlesEnabled(true)
-            syncFrontmostTargetApp(trigger: .activation)
+            workspaceService.update(consumerID: "thread", titlesEnabled: true)
+            workspaceService.sampleNow(trigger: .activation)
             return
         }
 
@@ -895,33 +912,20 @@ final class MokukuThread: NSObject, ObservableObject, NSMenuDelegate {
         let pid = front.processIdentifier
         if pid != lastFrontPID {
             lastFrontPID = pid
-            eventSource.setTargetApp(pid: pid, bundleID: front.bundleIdentifier, appName: appName)
-            eventSource.sampleNow(pid: pid, bundleID: front.bundleIdentifier, appName: appName, trigger: .activation)
+            workspaceService.sampleNow(trigger: .activation)
             return
         }
 
         let needsPromptTick = snapshot.candidate != nil || (now - lastSignalAt) < 3.5
         let heartbeatInterval = needsPromptTick ? 0.95 : 2.95
         if (now - lastSignalAt) >= heartbeatInterval {
-            eventSource.sampleNow(pid: pid, bundleID: front.bundleIdentifier, appName: appName, trigger: .heartbeat)
+            workspaceService.sampleNow(trigger: .heartbeat)
         }
     }
 
     private func syncFrontmostTargetApp(trigger: ContextSignal.Trigger) {
         guard started, !demo else { return }
-        let ownPID = ProcessInfo.processInfo.processIdentifier
-        let ownBundle = Bundle.main.bundleIdentifier
-        guard let front = NSWorkspace.shared.frontmostApplication,
-              front.processIdentifier != ownPID,
-              !(ownBundle != nil && front.bundleIdentifier == ownBundle),
-              front.activationPolicy == .regular,
-              let appName = front.localizedName else {
-            return
-        }
-        let pid = front.processIdentifier
-        lastFrontPID = pid
-        eventSource.setTargetApp(pid: pid, bundleID: front.bundleIdentifier, appName: appName)
-        eventSource.sampleNow(pid: pid, bundleID: front.bundleIdentifier, appName: appName, trigger: trigger)
+        workspaceService.sampleNow(trigger: trigger)
     }
 
     private func handleContextSignal(_ signal: ContextSignal) {
@@ -1070,6 +1074,17 @@ final class MokukuThread: NSObject, ObservableObject, NSMenuDelegate {
             let interruptedLabel = newScene.isEmpty ? (interruptedKind == .none ? (newTask.sourceApp.isEmpty ? "切换任务" : newTask.sourceApp) : interruptedKind.label) : newScene
             let interruptedSourceKey = "\(interruptedKind.rawValue)|\(interruptedLabel)"
             let validMemoryTitle = newTask.displayTitle.count >= 2 && newTask.displayTitle != newTask.sourceApp
+
+            chronicleBus?.emit(ChronicleIncomingEvent(
+                domain: "attention",
+                kind: returning ? "task_resumed" : "task_entered",
+                appBundle: signal?.bundleID ?? "",
+                appName: newTask.sourceApp,
+                title: newTask.displayTitle,
+                bodyText: newScene,
+                durationSeconds: focusedBeforeSwitch,
+                metadataJSON: "{\"interruption\":\"\(interruptedKind.rawValue)\",\"justInterrupted\":\(updated.justInterrupted)}"
+            ))
 
             Task { [weak self, attentionLedger, memoryStore, engine] in
                 await attentionLedger.recordActiveDuration(

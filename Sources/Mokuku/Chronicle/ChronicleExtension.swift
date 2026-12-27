@@ -1,0 +1,571 @@
+import AppKit
+import AVFoundation
+import SwiftUI
+import PostureCore
+
+/// 「录己（Chronicle）」：纯粹给 AI 读的静默个人上下文底座。
+/// - 零主界面、零监控仪表盘、零弹窗打扰；
+/// - 复用宿主共享 `VisionSensorService`、`WorkspaceSensorService`、`SystemLifecycleService` 与 `ChronicleBus`；
+/// - 通过原生 SQLite3 + FTS5（`0o600`）与低分辨率 HEIC 关键帧归档 L1 生理特征 + L2 工作流事件。
+@MainActor
+enum ChronicleExtension {
+    static let id = "chronicle"
+    static let title = "录己（AI 记忆底座）"
+    static var testStorageDirectory: URL?
+
+    static var registration: ExtensionRegistration {
+        ExtensionRegistration(
+            id: id,
+            title: title,
+            detail: "纯粹给 AI 读的静默底座：本地 SQLite + FTS5 + 关键帧归档生理与注意力全量事件，附只读 CLI。",
+            symbol: "cylinder.split.1x2",
+            builtIn: true
+        ) { context in
+            let dir = ChronicleExtension.testStorageDirectory
+            let controller = ChronicleController(
+                vision: context.vision,
+                workspace: context.workspace,
+                lifecycle: context.lifecycle,
+                presence: context.presence,
+                chronicleBus: context.chronicleBus,
+                databaseURL: dir?.appendingPathComponent("chronicle.db"),
+                blobsURL: dir?.appendingPathComponent("chronicle-blobs", isDirectory: true)
+            )
+            controller.start()
+            return ActiveExtension(
+                configuration: { AnyView(ChronicleSettings(controller: controller)) },
+                makeMenu: { controller.statusSubmenu },
+                stop: { controller.stop() }
+            )
+        }
+    }
+}
+
+@MainActor
+final class ChronicleController: ObservableObject {
+    private static let consumerID = "chronicle"
+    private static let bodyFlushInterval: Double = 30.0
+    private static let eventKeyframeCooldown: Double = 45.0
+
+    let store: ChronicleStore
+    private let defaults: UserDefaults
+    private let vision: VisionSensorService
+    private let workspace: WorkspaceSensorService
+    private let lifecycle: SystemLifecycleService
+    private let presence: CompanionPresenceHub
+    private let chronicleBus: ChronicleBus
+
+    private var started = false
+    private var tickTask: Task<Void, Never>?
+    private var lastKeyframeAt: Double = 0
+    private var lastEventKeyframeAt: Double = -100
+    private var lastBodyFlushAt: Double = 0
+    private var lastPrunedDay: String = ""
+    private var lastActiveApp: String = ""
+    private var lastActiveTitle: String = ""
+    private var lastWasStrained: Bool = false
+
+    // 30 秒生理特征聚合桶（绝不按 6Hz 写库）
+    private var bodySamples = 0
+    private var bodySeatedSamples = 0
+    private var rollSamples: [Double] = []
+    private var shoulderSamples: [Double] = []
+    private var lumaSamples: [Double] = []
+    private var strainSeconds = 0.0
+    private var lastSampleTimestamp: Double = 0
+
+    let statusSubmenu: NSMenu = {
+        let menu = NSMenu(title: "录己")
+        menu.autoenablesItems = false
+        return menu
+    }()
+
+    @Published var recordBodyTelemetry: Bool {
+        didSet {
+            guard oldValue != recordBodyTelemetry else { return }
+            defaults.set(recordBodyTelemetry, forKey: "chronicle.recordBodyTelemetry")
+            syncVisionLease()
+        }
+    }
+
+    @Published var recordKeyframes: Bool {
+        didSet {
+            guard oldValue != recordKeyframes else { return }
+            defaults.set(recordKeyframes, forKey: "chronicle.recordKeyframes")
+            syncVisionLease()
+        }
+    }
+
+    @Published var keyframeIntervalMinutes: Int {
+        didSet {
+            let clamped = max(1, min(30, keyframeIntervalMinutes))
+            if keyframeIntervalMinutes != clamped { keyframeIntervalMinutes = clamped; return }
+            defaults.set(clamped, forKey: "chronicle.keyframeIntervalMinutes")
+        }
+    }
+
+    @Published var keyframeRetentionDays: Int {
+        didSet {
+            let clamped = max(1, min(365, keyframeRetentionDays))
+            if keyframeRetentionDays != clamped { keyframeRetentionDays = clamped; return }
+            defaults.set(clamped, forKey: "chronicle.keyframeRetentionDays")
+        }
+    }
+
+    @Published var recordWorkspaceEvents: Bool {
+        didSet {
+            guard oldValue != recordWorkspaceEvents else { return }
+            defaults.set(recordWorkspaceEvents, forKey: "chronicle.recordWorkspaceEvents")
+            syncWorkspaceLease()
+        }
+    }
+
+    @Published var allowBackgroundCamera: Bool {
+        didSet {
+            guard oldValue != allowBackgroundCamera else { return }
+            defaults.set(allowBackgroundCamera, forKey: "chronicle.allowBackgroundCamera")
+            syncVisionLease()
+        }
+    }
+
+    @Published private(set) var stats: ChronicleStats = .empty
+    @Published private(set) var actionNotice: String = ""
+
+    init(
+        vision: VisionSensorService,
+        workspace: WorkspaceSensorService,
+        lifecycle: SystemLifecycleService,
+        presence: CompanionPresenceHub,
+        chronicleBus: ChronicleBus,
+        defaults: UserDefaults = .standard,
+        databaseURL: URL? = nil,
+        blobsURL: URL? = nil
+    ) {
+        self.vision = vision
+        self.workspace = workspace
+        self.lifecycle = lifecycle
+        self.presence = presence
+        self.chronicleBus = chronicleBus
+        self.defaults = defaults
+        self.store = ChronicleStore(databaseURL: databaseURL, blobsDirectoryURL: blobsURL)
+
+        self.recordBodyTelemetry = defaults.object(forKey: "chronicle.recordBodyTelemetry") as? Bool ?? true
+        self.recordKeyframes = defaults.object(forKey: "chronicle.recordKeyframes") as? Bool ?? true
+        self.keyframeIntervalMinutes = defaults.object(forKey: "chronicle.keyframeIntervalMinutes") as? Int ?? 5
+        self.keyframeRetentionDays = defaults.object(forKey: "chronicle.keyframeRetentionDays") as? Int ?? 30
+        self.recordWorkspaceEvents = defaults.object(forKey: "chronicle.recordWorkspaceEvents") as? Bool ?? true
+        self.allowBackgroundCamera = defaults.object(forKey: "chronicle.allowBackgroundCamera") as? Bool ?? false
+        rebuildMenu()
+    }
+
+    func start() {
+        guard !started else { return }
+        started = true
+        let now = ProcessInfo.processInfo.systemUptime
+        lastBodyFlushAt = now
+        lastKeyframeAt = now
+
+        chronicleBus.setSink(id: Self.consumerID) { [weak self] event in
+            self?.enqueue(event)
+        }
+        lifecycle.setObserver(id: Self.consumerID) { [weak self] event in
+            self?.handleLifecycle(event)
+        }
+        presence.setEventHandler(id: Self.consumerID) { [weak self] event in
+            self?.handlePresence(event)
+        }
+        vision.setFrameObserver(id: Self.consumerID) { [weak self] packet in
+            self?.handleVisionPacket(packet)
+        }
+        workspace.setObserver(id: Self.consumerID) { [weak self] obs in
+            self?.handleWorkspaceObservation(obs)
+        }
+
+        syncVisionLease()
+        syncWorkspaceLease()
+        refreshStats()
+
+        tickTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(15))
+                guard !Task.isCancelled else { break }
+                self?.periodicTick()
+            }
+        }
+    }
+
+    func stop() {
+        guard started else { return }
+        started = false
+        tickTask?.cancel(); tickTask = nil
+        flushBodyAggregate(force: true)
+
+        chronicleBus.setSink(id: Self.consumerID, handler: nil)
+        lifecycle.setObserver(id: Self.consumerID, handler: nil)
+        presence.setEventHandler(id: Self.consumerID, handler: nil)
+        vision.setFrameObserver(id: Self.consumerID, handler: nil)
+        workspace.setObserver(id: Self.consumerID, handler: nil)
+
+        vision.release(consumerID: Self.consumerID)
+        workspace.release(consumerID: Self.consumerID)
+    }
+
+    func refreshStats() {
+        Task { [weak self, store] in
+            let next = await store.stats(days: 30)
+            guard let self else { return }
+            self.stats = next
+            self.rebuildMenu()
+        }
+    }
+
+    func clearToday() {
+        let today = ChronicleStore.dayKey(for: Date())
+        Task { [weak self, store] in
+            await store.clearDay(today)
+            let next = await store.stats(days: 30)
+            guard let self else { return }
+            self.stats = next
+            self.actionNotice = "已清空今日（\(today)）归档数据"
+            self.rebuildMenu()
+        }
+    }
+
+    func clearAll() {
+        Task { [weak self, store] in
+            await store.clearAll()
+            let next = await store.stats(days: 30)
+            guard let self else { return }
+            self.stats = next
+            self.actionNotice = "已清空全部录己归档与关键帧"
+            self.rebuildMenu()
+        }
+    }
+
+    func copyCLICommand() {
+        let cmd = "mokuku-chronicle stats --json"
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(cmd, forType: .string)
+        actionNotice = "已复制：\(cmd)"
+    }
+
+    func enqueue(_ event: ChronicleIncomingEvent) {
+        Task { [weak self, store] in
+            _ = await store.recordEvent(event)
+            guard let self, self.stats.totalEvents < 10 else { return }
+            self.refreshStats()
+        }
+    }
+
+    private func syncVisionLease() {
+        guard started else { return }
+        // 仅当用户显式允许后台独立开摄像头时才持有 lease；否则零额外耗电，搭便车订阅坐姿插件已启动的共享帧流。
+        if allowBackgroundCamera && (recordBodyTelemetry || recordKeyframes) &&
+            AVCaptureDevice.authorizationStatus(for: .video) == .authorized {
+            var quiet = MonitorTuning()
+            quiet.faceHertz = 3
+            quiet.bodyHertz = 2
+            vision.acquire(request: VisionConsumerRequest(
+                id: Self.consumerID,
+                backend: PoseWorker.isAvailable ? .mediaPipe : .appleVision,
+                tuning: quiet,
+                needsHands: false,
+                needsOral: false,
+                needsPreviewImage: false,
+                needsFaceLandmarks: false,
+                allowPermissionPrompt: false
+            ))
+        } else {
+            vision.release(consumerID: Self.consumerID)
+        }
+    }
+
+    private func syncWorkspaceLease() {
+        guard started else { return }
+        if recordWorkspaceEvents {
+            workspace.acquire(consumerID: Self.consumerID, titlesEnabled: AXIsProcessTrusted())
+        } else {
+            workspace.release(consumerID: Self.consumerID)
+        }
+    }
+
+    private func handleLifecycle(_ event: SystemLifecycleEvent) {
+        let kind: String
+        switch event {
+        case .systemWillSleep: kind = "system_sleep"
+        case .systemDidWake: kind = "system_wake"
+        case .displayDidSleep: kind = "display_sleep"
+        case .displayDidWake: kind = "display_wake"
+        case .sessionDidResignActive: kind = "session_inactive"
+        case .sessionDidBecomeActive: kind = "session_active"
+        case .screenLocked: kind = "screen_locked"
+        case .screenUnlocked: kind = "screen_unlocked"
+        }
+        if event == .screenLocked || event == .systemWillSleep {
+            flushBodyAggregate(force: true)
+        }
+        enqueue(ChronicleIncomingEvent(
+            domain: "lifecycle",
+            kind: kind,
+            appBundle: "com.kojyufu.mokuku",
+            appName: "macOS",
+            title: kind
+        ))
+    }
+
+    private func handlePresence(_ event: PresenceEvent) {
+        let now = ProcessInfo.processInfo.systemUptime
+        switch event {
+        case .returnedToDesk(let awaySeconds):
+            enqueue(ChronicleIncomingEvent(
+                domain: "body",
+                kind: "return_to_desk",
+                appBundle: "com.kojyufu.mokuku",
+                appName: "Mokuku",
+                title: "离座归来",
+                durationSeconds: awaySeconds
+            ))
+            requestKeyframe(trigger: "return_to_desk", isEvent: true, at: now)
+
+        case .fatigueBrainFog(let lateNight, let strains, let switches):
+            enqueue(ChronicleIncomingEvent(
+                domain: "body",
+                kind: "fatigue_brain_fog",
+                appBundle: "com.kojyufu.mokuku",
+                appName: "Mokuku",
+                title: lateNight ? "深夜疲态共振" : "日间疲态共振",
+                metadataJSON: "{\"lateNight\":\(lateNight),\"strains\":\(strains),\"switches\":\(switches)}"
+            ))
+
+        case .flowBreakOpportunity(let mins):
+            enqueue(ChronicleIncomingEvent(
+                domain: "attention",
+                kind: "flow_break_opportunity",
+                appBundle: "com.kojyufu.mokuku",
+                appName: "Mokuku",
+                title: "深度专注 \(mins) 分钟后自然断点",
+                durationSeconds: Double(mins * 60)
+            ))
+            if mins >= 30 {
+                requestKeyframe(trigger: "deep_flow_30m", isEvent: true, at: now)
+            }
+        }
+    }
+
+    private func handleVisionPacket(_ packet: AnalysisPacket) {
+        guard started, recordBodyTelemetry || recordKeyframes else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        let obs = packet.observation
+        bodySamples += 1
+        let seated = obs.faceCount > 0
+        if seated { bodySeatedSamples += 1 }
+        if let roll = obs.roll { rollSamples.append(roll) }
+        if let ls = obs.joints[.leftShoulder], let rs = obs.joints[.rightShoulder],
+           ls.confidence >= 0.4, rs.confidence >= 0.4 {
+            let deg = Geometry.lineAngle(from: ls.location, to: rs.location, imageSize: obs.imageSize)
+            shoulderSamples.append(deg)
+        }
+        if let luma = packet.ambientLuma { lumaSamples.append(luma) }
+
+        let strainedNow = (obs.roll.map { abs($0) >= 6.0 } ?? false)
+        if lastSampleTimestamp > 0 && now >= lastSampleTimestamp && strainedNow {
+            strainSeconds += min(2.0, now - lastSampleTimestamp)
+        }
+        lastSampleTimestamp = now
+
+        if strainedNow && !lastWasStrained {
+            requestKeyframe(trigger: "strain_onset", isEvent: true, at: now)
+        }
+        lastWasStrained = strainedNow
+
+        if (now - lastBodyFlushAt) >= Self.bodyFlushInterval {
+            flushBodyAggregate(force: false)
+        }
+    }
+
+    private func handleWorkspaceObservation(_ obs: WorkspaceObservation) {
+        guard started, recordWorkspaceEvents else { return }
+        let sig = obs.signal
+        if sig.isSensitive || sig.isTransientDialog || obs.enrichment.shouldIgnoreAsMicroSwitch {
+            return
+        }
+        let subject = obs.enrichment.cleanSubject.isEmpty ? sig.windowTitle : obs.enrichment.cleanSubject
+        lastActiveApp = sig.appName
+        lastActiveTitle = subject
+        let detailParts = [obs.enrichment.sceneTag, sig.webHostHint, sig.documentHint].filter { !$0.isEmpty }
+        enqueue(ChronicleIncomingEvent(
+            domain: "attention",
+            kind: sig.trigger == .activation ? "app_activated" : "window_signal",
+            appBundle: sig.bundleID ?? "",
+            appName: sig.appName,
+            title: subject,
+            bodyText: detailParts.joined(separator: " · "),
+            metadataJSON: "{\"interruption\":\"\(obs.enrichment.interruptionKind.rawValue)\",\"edited\":\(sig.isEdited)}"
+        ))
+    }
+
+    private func periodicTick() {
+        guard started else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        flushBodyAggregate(force: false)
+        if recordKeyframes && vision.isRunning && presence.isSeated &&
+            (now - lastKeyframeAt) >= Double(keyframeIntervalMinutes * 60) {
+            requestKeyframe(trigger: "baseline_\(keyframeIntervalMinutes)m", isEvent: false, at: now)
+        }
+        let today = ChronicleStore.dayKey(for: Date())
+        if today != lastPrunedDay {
+            lastPrunedDay = today
+            let days = keyframeRetentionDays
+            Task { [store] in
+                _ = await store.pruneOldKeyframes(retentionDays: days)
+            }
+        }
+        refreshStats()
+    }
+
+    private func flushBodyAggregate(force: Bool) {
+        guard recordBodyTelemetry, bodySamples > 0 else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        guard force || (now - lastBodyFlushAt) >= Self.bodyFlushInterval else { return }
+        lastBodyFlushAt = now
+
+        let seatedRatio = Double(bodySeatedSamples) / Double(max(1, bodySamples))
+        let rollMed = Self.median(rollSamples)
+        let shoulderMed = Self.median(shoulderSamples)
+        let lumaMed = Self.median(lumaSamples)
+        let strained = strainSeconds
+        let count = bodySamples
+
+        bodySamples = 0
+        bodySeatedSamples = 0
+        rollSamples.removeAll()
+        shoulderSamples.removeAll()
+        lumaSamples.removeAll()
+        strainSeconds = 0
+
+        var parts: [String] = [String(format: "seated=%.2f", seatedRatio)]
+        if let rollMed { parts.append(String(format: "roll=%.1f°", rollMed)) }
+        if let shoulderMed { parts.append(String(format: "shoulder=%.1f°", shoulderMed)) }
+        if let lumaMed { parts.append(String(format: "luma=%.2f", lumaMed)) }
+        if strained > 0 { parts.append(String(format: "strain=%.0fs", strained)) }
+
+        enqueue(ChronicleIncomingEvent(
+            domain: "body",
+            kind: "body_state",
+            appBundle: "com.kojyufu.mokuku",
+            appName: "Mokuku",
+            title: seatedRatio >= 0.5 ? "在座生理切片" : "离座/弱可见切片",
+            bodyText: parts.joined(separator: " "),
+            durationSeconds: Self.bodyFlushInterval,
+            metadataJSON: "{\"samples\":\(count),\"seatedRatio\":\(String(format: "%.3f", seatedRatio))}"
+        ))
+    }
+
+    private func requestKeyframe(trigger: String, isEvent: Bool, at now: Double) {
+        guard recordKeyframes, vision.isRunning else { return }
+        if isEvent && (now - lastEventKeyframeAt) < Self.eventKeyframeCooldown { return }
+        if isEvent { lastEventKeyframeAt = now }
+        lastKeyframeAt = now
+        let app = lastActiveApp
+        let title = lastActiveTitle
+        vision.captureKeyframe(maxWidth: 640, quality: 0.72) { [weak self, store] data, width, height, ext in
+            guard let data, width > 0, height > 0 else { return }
+            let controller = self
+            Task {
+                _ = await store.recordKeyframe(
+                    data: data,
+                    ext: ext,
+                    width: width,
+                    height: height,
+                    triggerKind: trigger,
+                    activeApp: app,
+                    activeTitle: title
+                )
+                await MainActor.run { controller?.refreshStats() }
+            }
+        }
+    }
+
+    private func rebuildMenu() {
+        statusSubmenu.removeAllItems()
+        let info = NSMenuItem(
+            title: "已归档 \(stats.totalEvents) 条事件 · \(stats.totalKeyframes) 张关键帧",
+            action: nil,
+            keyEquivalent: ""
+        )
+        info.isEnabled = false
+        statusSubmenu.addItem(info)
+        let copy = NSMenuItem(title: "复制 AI 查询命令", action: #selector(menuCopyCLI), keyEquivalent: "")
+        copy.target = self
+        statusSubmenu.addItem(copy)
+    }
+
+    @objc private func menuCopyCLI() { copyCLICommand() }
+
+    private static func median(_ values: [Double]) -> Double? {
+        guard !values.isEmpty else { return nil }
+        let sorted = values.sorted()
+        let mid = sorted.count / 2
+        if sorted.count % 2 == 1 { return sorted[mid] }
+        return (sorted[mid - 1] + sorted[mid]) * 0.5
+    }
+}
+
+struct ChronicleSettings: View {
+    @ObservedObject var controller: ChronicleController
+
+    var body: some View {
+        SettingsForm {
+            Section("录己（纯粹给 AI 读的静默底座）") {
+                Text("零主界面、零监控仪表盘：把身体节律、注意力事件与关键帧统一写入本机 SQLite + FTS5（0o600），供你的 DSH、CyberKukuMe 或其他本地 Agent 只读检索。")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+
+                Toggle("归档生理状态切片（30 秒聚合，不按 6Hz 写库）", isOn: $controller.recordBodyTelemetry)
+                Toggle("归档工作流与注意力事件（复用共享 AXObserver）", isOn: $controller.recordWorkspaceEvents)
+                Toggle("抓拍低分辨率关键帧（640×360 HEIC）", isOn: $controller.recordKeyframes)
+                Toggle("允许坐姿插件关闭时后台独立开摄像头", isOn: $controller.allowBackgroundCamera)
+
+                Stepper("定时关键帧间隔：\(controller.keyframeIntervalMinutes) 分钟", value: $controller.keyframeIntervalMinutes, in: 1...30)
+                Stepper("关键帧滚动保留：\(controller.keyframeRetentionDays) 天", value: $controller.keyframeRetentionDays, in: 1...365)
+            }
+
+            Section("本机存储与统计") {
+                LabeledContent("事件总数（近 30 天）", value: "\(controller.stats.totalEvents) 条")
+                LabeledContent("关键帧数（近 30 天）", value: "\(controller.stats.totalKeyframes) 张")
+                LabeledContent("数据库占用", value: Self.formatBytes(controller.stats.databaseBytes))
+                LabeledContent("关键帧占用", value: Self.formatBytes(controller.stats.keyframesDirBytes))
+                HStack(spacing: 10) {
+                    Button("刷新统计") { controller.refreshStats() }
+                    Button("清空今日") { controller.clearToday() }
+                    Button("清空全部") { controller.clearAll() }
+                }
+            }
+
+            Section("AI 只读查询入口（CLI）") {
+                Text(verbatim: "mokuku-chronicle stats --json\nmokuku-chronicle timeline --date YYYY-MM-DD --json\nmokuku-chronicle query \"飞书\" --days 7 --json\nmokuku-chronicle keyframes --json\nmokuku-chronicle export --days 7 --format markdown")
+                    .font(.system(.caption, design: .monospaced))
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(8)
+                    .background(Color(nsColor: .textBackgroundColor))
+                    .clipShape(RoundedRectangle(cornerRadius: 6))
+
+                HStack(spacing: 10) {
+                    Button("复制命令") { controller.copyCLICommand() }
+                    if !controller.actionNotice.isEmpty {
+                        Text(controller.actionNotice)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+        }
+    }
+
+    private static func formatBytes(_ bytes: Int64) -> String {
+        let formatter = ByteCountFormatter()
+        formatter.countStyle = .file
+        return formatter.string(fromByteCount: bytes)
+    }
+}

@@ -14,7 +14,12 @@ enum PostureExtension {
             symbol: "figure.seated.side",
             builtIn: true
         ) { context in
-            let model = DiagnosticModel()
+            let model = DiagnosticModel(
+                demo: false,
+                vision: context.vision,
+                lifecycle: context.lifecycle,
+                chronicleBus: context.chronicleBus
+            )
             model.presence = context.presence
             context.presence.setEyesConnected(true)
             let desktop = DesktopCoordinator(model: model, output: context.bubbles)

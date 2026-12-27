@@ -11,7 +11,11 @@ let package = Package(
     targets: [
         .target(name: "PostureCore"),
         .executableTarget(name: "MokukuUpdateInstaller", dependencies: ["PostureCore"]),
-        .executableTarget(name: "Mokuku", dependencies: ["PostureCore"]),
+        .executableTarget(
+            name: "Mokuku",
+            dependencies: ["PostureCore"],
+            linkerSettings: [.linkedLibrary("sqlite3")]
+        ),
         // Dependency-free native checks also run with Command Line Tools alone.
         .executableTarget(name: "PostureCoreChecks", dependencies: ["PostureCore"], path: "Tests/PostureCoreTests")
     ]

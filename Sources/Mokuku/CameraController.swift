@@ -3,6 +3,7 @@ import AVFoundation
 import Vision
 import CoreImage
 import ImageIO
+import UniformTypeIdentifiers
 import CryptoKit
 import Metal
 import PostureCore
@@ -42,11 +43,12 @@ struct AnalysisPacket {
     let inferenceMilliseconds: Double
     let cameraName: String
     let bodyBackendName: String
+    let ambientLuma: Double?
     init(generation: Int, observation: Observation, image: CGImage?, inferenceMilliseconds: Double,
-         cameraName: String, bodyBackendName: String = "Apple Vision") {
+         cameraName: String, bodyBackendName: String = "Apple Vision", ambientLuma: Double? = nil) {
         self.generation = generation; self.observation = observation; self.image = image
         self.inferenceMilliseconds = inferenceMilliseconds; self.cameraName = cameraName
-        self.bodyBackendName = bodyBackendName
+        self.bodyBackendName = bodyBackendName; self.ambientLuma = ambientLuma
     }
 }
 
@@ -83,6 +85,13 @@ final class CameraController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
     private let captureQueue = DispatchQueue(label: "posture.capture.frames", qos: .userInitiated)
     private let analysisQueue = DispatchQueue(label: "posture.capture.face", qos: .userInitiated)
     private let bodyQueue = DispatchQueue(label: "posture.capture.body", qos: .utility)
+    private let keyframeQueue = DispatchQueue(label: "posture.capture.keyframe", qos: .utility)
+    private struct KeyframeRequest {
+        let maxWidth: Int
+        let quality: CGFloat
+        let completion: @Sendable (Data?, Int, Int, String) -> Void
+    }
+    private var pendingKeyframe: KeyframeRequest?
     private var faceBusy = false, bodyBusy = false
     private var tuning = MonitorTuning()
     private var handMonitoring = true, oralMonitoring = false
@@ -234,6 +243,102 @@ final class CameraController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         lifecycleLock.unlock()
     }
 
+    /// 一次性按需抓拍低分辨率关键帧（优先 HEIC，回退 JPEG），绝不常驻缓存图像像素。
+    func captureKeyframeData(
+        maxWidth: Int = 640,
+        quality: CGFloat = 0.72,
+        completion: @escaping @Sendable (Data?, Int, Int, String) -> Void
+    ) {
+        lifecycleLock.lock()
+        let active = desiredRunning && capturing
+        guard active else {
+            lifecycleLock.unlock()
+            completion(nil, 0, 0, "")
+            return
+        }
+        let previous = pendingKeyframe
+        pendingKeyframe = KeyframeRequest(maxWidth: max(160, min(1280, maxWidth)), quality: quality, completion: completion)
+        lifecycleLock.unlock()
+        previous?.completion(nil, 0, 0, "")
+    }
+
+    static func encodeKeyframe(
+        from cgImage: CGImage,
+        maxWidth: Int = 640,
+        quality: CGFloat = 0.72
+    ) -> (data: Data, width: Int, height: Int, ext: String)? {
+        let srcW = cgImage.width
+        let srcH = cgImage.height
+        guard srcW > 0, srcH > 0 else { return nil }
+        let targetW = min(maxWidth, srcW)
+        let targetH = max(2, Int((Double(srcH) * Double(targetW) / Double(srcW)).rounded()))
+        let targetImage: CGImage
+        if targetW == srcW && targetH == srcH {
+            targetImage = cgImage
+        } else {
+            let colorSpace = CGColorSpaceCreateDeviceRGB()
+            guard let ctx = CGContext(
+                data: nil,
+                width: targetW,
+                height: targetH,
+                bitsPerComponent: 8,
+                bytesPerRow: 0,
+                space: colorSpace,
+                bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+            ) else { return nil }
+            ctx.interpolationQuality = .medium
+            ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: targetW, height: targetH))
+            guard let resized = ctx.makeImage() else { return nil }
+            targetImage = resized
+        }
+
+        let candidates: [(UTType, String)] = [(.heic, "heic"), (.jpeg, "jpg")]
+        for (utType, ext) in candidates {
+            let mutable = NSMutableData()
+            guard let dest = CGImageDestinationCreateWithData(mutable, utType.identifier as CFString, 1, nil) else {
+                continue
+            }
+            let opts: [CFString: Any] = [kCGImageDestinationLossyCompressionQuality: max(0.3, min(0.95, quality))]
+            CGImageDestinationAddImage(dest, targetImage, opts as CFDictionary)
+            if CGImageDestinationFinalize(dest), mutable.length > 0 {
+                return (mutable as Data, targetW, targetH, ext)
+            }
+        }
+        return nil
+    }
+
+    private func computeAmbientLuma(from buffer: CVPixelBuffer) -> Double? {
+        guard CVPixelBufferGetPixelFormatType(buffer) == kCVPixelFormatType_32BGRA,
+              CVPixelBufferLockBaseAddress(buffer, .readOnly) == kCVReturnSuccess else {
+            return nil
+        }
+        defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
+        guard let base = CVPixelBufferGetBaseAddress(buffer) else { return nil }
+        let width = CVPixelBufferGetWidth(buffer)
+        let height = CVPixelBufferGetHeight(buffer)
+        let bytesPerRow = CVPixelBufferGetBytesPerRow(buffer)
+        guard width >= 8, height >= 8 else { return nil }
+        let ptr = base.assumingMemoryBound(to: UInt8.self)
+        var sum = 0.0
+        var count = 0.0
+        let grid = 8
+        for gy in 0..<grid {
+            let y = min(height - 1, (gy * height) / grid + height / (grid * 2))
+            let row = ptr.advanced(by: y * bytesPerRow)
+            for gx in 0..<grid {
+                let x = min(width - 1, (gx * width) / grid + width / (grid * 2))
+                let px = row.advanced(by: x * 4)
+                let b = Double(px[0])
+                let g = Double(px[1])
+                let r = Double(px[2])
+                sum += (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255.0
+                count += 1
+            }
+        }
+        guard count > 0 else { return nil }
+        return min(1.0, max(0.0, sum / count))
+    }
+
     func shutdown() {
         lifecycleLock.lock(); generation += 1; desiredRunning = false; capturing = false
         let worker = poseWorker; poseWorker = nil
@@ -374,8 +479,22 @@ final class CameraController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         let landmarks = needsFaceLandmarks, name = deviceName, hash = deviceHash, bodySignature = configuredBodySignature
         let first = !firstVideoSent; firstVideoSent = true
         let latency = now - startedAt
+        let kfRequest = pendingKeyframe
+        pendingKeyframe = nil
         lifecycleLock.unlock()
         let buffer = checkFrames.map { (27..<40).contains(latency) ? $0.tilted : $0.neutral } ?? cameraBuffer
+        if let kfRequest {
+            let ci = CIImage(cvPixelBuffer: buffer)
+            let cgCtx = ciContext
+            keyframeQueue.async {
+                guard let cgImage = cgCtx.createCGImage(ci, from: ci.extent),
+                      let encoded = CameraController.encodeKeyframe(from: cgImage, maxWidth: kfRequest.maxWidth, quality: kfRequest.quality) else {
+                    kfRequest.completion(nil, 0, 0, "")
+                    return
+                }
+                kfRequest.completion(encoded.data, encoded.width, encoded.height, encoded.ext)
+            }
+        }
         if first { DispatchQueue.main.async { [weak self] in
             guard let self, self.isCurrent(token, requireCapturing: true) else { return }
             self.onFirstVideoFrame?(latency)
@@ -503,6 +622,7 @@ final class CameraController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         defer { lifecycleLock.lock(); if generation == token { faceBusy = false }; lifecycleLock.unlock() }
         guard isCurrent(token, requireCapturing: true) else { return }
         let begun = ProcessInfo.processInfo.systemUptime
+        let luma = computeAmbientLuma(from: buffer)
         lifecycleLock.lock(); let preference = tuning.computePreference; lifecycleLock.unlock()
         if faceComputePreference != preference {
             VisionCompute.configure([faceRequest, landmarksRequest, handRequest], preference: preference); faceComputePreference = preference
@@ -561,7 +681,7 @@ final class CameraController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
                 guard isCurrent(token, requireCapturing: true) else { return }
                 delivery.submit(AnalysisPacket(generation: token, observation: observation, image: nil,
                     inferenceMilliseconds: (ProcessInfo.processInfo.systemUptime - begun) * 1000,
-                    cameraName: name, bodyBackendName: backend.label))
+                    cameraName: name, bodyBackendName: backend.label, ambientLuma: luma))
             } catch {
                 // Optional hand/landmark failures must never stop the camera or raw preview.
                 // Do not deliver stale face angles as a fresh observation.
@@ -572,7 +692,8 @@ final class CameraController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
                     faceCount: 0, bodyCount: 0, faceBox: nil, faceConfidence: 0, roll: nil, yaw: nil, pitch: nil, joints: [:],
                     bodyFailureReason: "视觉分析短暂失败")
                 delivery.submit(AnalysisPacket(generation: token, observation: observation, image: nil,
-                    inferenceMilliseconds: (ProcessInfo.processInfo.systemUptime - begun) * 1000, cameraName: name, bodyBackendName: backend.label))
+                    inferenceMilliseconds: (ProcessInfo.processInfo.systemUptime - begun) * 1000,
+                    cameraName: name, bodyBackendName: backend.label, ambientLuma: luma))
             }
         }
     }

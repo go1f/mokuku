@@ -86,6 +86,10 @@ final class CompanionHost: NSObject, ObservableObject {
     let output: ReminderPanelController
     let bubbles: BubbleHub
     let presence: CompanionPresenceHub
+    let lifecycle: SystemLifecycleService
+    let vision: VisionSensorService
+    let workspace: WorkspaceSensorService
+    let chronicleBus: ChronicleBus
     let appearance: CompanionAppearance
     let extensions: ExtensionManager
     let updater: AppUpdater
@@ -105,9 +109,23 @@ final class CompanionHost: NSObject, ObservableObject {
         self.output = output
         bubbles = BubbleHub(renderer: output)
         presence = CompanionPresenceHub(defaults: defaults)
+        lifecycle = SystemLifecycleService(observeSystem: presentsOnScreen)
+        vision = VisionSensorService()
+        workspace = WorkspaceSensorService()
+        chronicleBus = ChronicleBus()
         updater = AppUpdater(enabled: presentsOnScreen)
         appearance = CompanionAppearance(output: output, defaults: defaults, presentsOnScreen: presentsOnScreen)
-        extensions = ExtensionManager(registrations: registrations, defaults: defaults, bubbles: bubbles, presence: presence, fetchCatalog: fetchCatalog)
+        extensions = ExtensionManager(
+            registrations: registrations,
+            defaults: defaults,
+            bubbles: bubbles,
+            presence: presence,
+            lifecycle: lifecycle,
+            vision: vision,
+            workspace: workspace,
+            chronicleBus: chronicleBus,
+            fetchCatalog: fetchCatalog
+        )
         super.init()
         output.onOpenMonitor = { [weak self] in self?.companionPreviewAction?() }
         extensions.openSettings = { [weak self] id in self?.showExtensionSettings(id) }
@@ -212,6 +230,10 @@ final class CompanionHost: NSObject, ObservableObject {
     func shutdown() {
         settings.close()
         extensions.shutdown()
+        workspace.shutdown()
+        vision.shutdown()
+        lifecycle.shutdown()
+        chronicleBus.shutdown()
         appearance.deactivate()
         output.shutdown()
         statusMenu.removeAllItems()

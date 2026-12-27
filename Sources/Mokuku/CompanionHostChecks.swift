@@ -38,6 +38,11 @@ enum CompanionHostChecks {
         try require(feishuValid, "InterruptionAndFeishuAnalyzer.check failed")
         let presenceValid = CompanionPresenceHub.check()
         try require(presenceValid, "CompanionPresenceHub.check failed")
+        try require(SystemLifecycleService.check(), "SystemLifecycleService.check failed")
+        try require(VisionSensorService.check(), "VisionSensorService.check failed")
+        try require(WorkspaceSensorService.check(), "WorkspaceSensorService.check failed")
+        let chronicleValid = await ChronicleStore.check()
+        try require(chronicleValid, "ChronicleStore.check failed")
         let memoryValid = await ThreadMemoryStore.check()
         try require(memoryValid, "ThreadMemoryStore.check failed")
         let ledgerValid = await AttentionLedger.check()
@@ -49,6 +54,7 @@ enum CompanionHostChecks {
         try require(MotionCoordinator.check(), "MotionCoordinator.check failed")
         try require(PostureExtension.registration.builtIn && PostureExtension.registration.symbol == "figure.seated.side")
         try require(MokukuThread.registration.builtIn && MokukuThread.registration.id == "thread" && MokukuThread.registration.title == "刚才干嘛来着？" && MokukuThread.registration.symbol == "sparkles")
+        try require(ChronicleExtension.registration.builtIn && ChronicleExtension.registration.id == "chronicle" && ChronicleExtension.registration.symbol == "cylinder.split.1x2")
         try await checkHUD()
         let suite = "mokuku.check." + UUID().uuidString
         let defaults = UserDefaults(suiteName: suite)!
@@ -173,28 +179,38 @@ enum CompanionHostChecks {
         let offlineStorageDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("mokuku-offline-storage-\(UUID().uuidString)", isDirectory: true)
         MokukuThread.testStorageDirectory = offlineStorageDir
+        ChronicleExtension.testStorageDirectory = offlineStorageDir
         defer {
             MokukuThread.testStorageDirectory = nil
+            ChronicleExtension.testStorageDirectory = nil
             offlineDefaults.removePersistentDomain(forName: offlineSuite)
             try? FileManager.default.removeItem(at: offlineStorageDir)
         }
         let offlineThread = MokukuThread.registration
+        let offlineChronicle = ChronicleExtension.registration
         let offlinePosture = ExtensionRegistration(
             id: posture.id, title: posture.title, detail: posture.detail, symbol: posture.symbol, builtIn: true,
             activate: posture.activate
         )
         let offlineHost = CompanionHost(
-            registrations: [offlinePosture, offlineThread],
+            registrations: [offlinePosture, offlineThread, offlineChronicle],
             defaults: offlineDefaults,
             presentsOnScreen: false,
             fetchCatalog: { throw ExtensionCatalog.CatalogError.unavailable }
         )
         await offlineHost.extensions.requestCatalog()?.value
         try require(offlineHost.extensions.catalogStatus == .failed)
-        try require(offlineHost.extensions.availableBuiltInEntries.map(\.id) == ["posture", "thread"])
+        try require(offlineHost.extensions.availableBuiltInEntries.map(\.id) == ["posture", "thread", "chronicle"])
         offlineHost.extensions.installAndEnable("thread")
         try require(offlineHost.extensions.installed["thread"] == true && offlineHost.extensions.active["thread"] != nil)
-        try require(offlineHost.extensions.availableBuiltInEntries.map(\.id) == ["posture"])
+        try require(offlineHost.extensions.availableBuiltInEntries.map(\.id) == ["posture", "chronicle"])
+        offlineHost.extensions.installAndEnable("chronicle")
+        try require(offlineHost.extensions.installed["chronicle"] == true && offlineHost.extensions.active["chronicle"] != nil)
+        offlineHost.chronicleBus.emit(ChronicleIncomingEvent(
+            domain: "attention", kind: "task_entered", appBundle: "com.apple.dt.Xcode",
+            appName: "Xcode", title: "Mokuku V2.4 验证", durationSeconds: 45
+        ))
+        try await Task.sleep(for: .milliseconds(120))
         if let path = ProcessInfo.processInfo.environment["MOKUKU_V2_RENDER_DIR"] {
             let folder = URL(fileURLWithPath: path, isDirectory: true)
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -203,7 +219,7 @@ enum CompanionHostChecks {
                 for (page, name, size) in [
                     (CompanionHost.SettingsPage.companion, "mokuku-companion", NSSize(width: 780, height: 640)),
                     (.extensions, "mokuku-extensions", NSSize(width: 780, height: 640)),
-                    (.configuration("thread"), "mokuku-thread", NSSize(width: 780, height: 1420))
+                    (.configuration("chronicle"), "mokuku-chronicle", NSSize(width: 780, height: 820))
                 ] {
                     win.setContentSize(size)
                     offlineHost.settingsPage = page

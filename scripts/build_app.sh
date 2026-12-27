@@ -14,6 +14,21 @@ mkdir -p "$app_path/Contents/MacOS" "$app_path/Contents/Resources"
 cp "$binary_dir/Mokuku" "$app_path/Contents/MacOS/Mokuku"
 mkdir -p "$app_path/Contents/Helpers"
 cp "$binary_dir/MokukuUpdateInstaller" "$app_path/Contents/Helpers/MokukuUpdateInstaller"
+mkdir -p "$app_path/Contents/Resources/bin"
+cat > "$app_path/Contents/Resources/bin/mokuku-chronicle" <<'EOF'
+#!/bin/sh
+SCRIPT="$0"
+while [ -L "$SCRIPT" ]; do
+  TARGET="$(readlink "$SCRIPT")"
+  case "$TARGET" in
+    /*) SCRIPT="$TARGET" ;;
+    *) SCRIPT="$(dirname "$SCRIPT")/$TARGET" ;;
+  esac
+done
+DIR="$(cd "$(dirname "$SCRIPT")" && pwd)"
+exec "$DIR/../../MacOS/Mokuku" --chronicle "$@"
+EOF
+chmod +x "$app_path/Contents/Resources/bin/mokuku-chronicle"
 cp "$project_root/App/Info.plist" "$app_path/Contents/Info.plist"
 iconset_path="$project_root/.local/icons/Mokuku.iconset"
 swift "$project_root/scripts/build_icons.swift" "$project_root/App/Assets/Companion.png" "$iconset_path" light

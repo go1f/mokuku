@@ -397,7 +397,14 @@ actor ThreadMemoryStore {
             self.estimatedTokensSaved = max(0, state.estimatedTokensSaved)
             // 升级后若检测到历史脏记忆（如「内存占用高」/「活动监视器」），立即自动净化落盘。
             if cleanedMainlines.count != state.mainlines.count || cleanedRules.count != state.appRules.count {
-                persist()
+                let sanitizedState = PersistedState(
+                    schemaVersion: 1,
+                    mainlines: cleanedMainlines,
+                    appRules: cleanedRules,
+                    localRuleHits: max(0, state.localRuleHits),
+                    estimatedTokensSaved: max(0, state.estimatedTokensSaved)
+                )
+                Self.persistState(sanitizedState, to: resolvedURL)
             }
         }
     }
@@ -812,8 +819,12 @@ actor ThreadMemoryStore {
             localRuleHits: localRuleHits,
             estimatedTokensSaved: estimatedTokensSaved
         )
+        Self.persistState(state, to: storageURL)
+    }
+
+    private static func persistState(_ state: PersistedState, to url: URL) {
         guard let data = try? SecureJSONStorage.encode(state) else { return }
-        try? SecureJSONStorage.writeAtomically(data, to: storageURL)
+        try? SecureJSONStorage.writeAtomically(data, to: url)
     }
 
     private static func loadState(from url: URL) -> PersistedState? {

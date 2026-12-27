@@ -88,13 +88,15 @@ final class DiagnosticModel: ObservableObject {
     private static let presenceHandlerID = "posture.diagnostic"
     private static let maxJawDeferralSeconds: Double = 600.0
     private static let flowBreakFallbackMinutes: Int = 35
+    private static let visionConsumerID = "posture"
+    private static let lifecycleObserverID = "posture.lifecycle"
     private var requestedStartAt: Double?
     private var nextJawCheck: Double?
     private var hasDeferredJawNudge = false
     private var deferredJawSince: Double?
-    var cameraSessionQueue: DispatchQueue { camera.sessionQueue }
-    var bodyUsesGPU: Bool { camera.bodyUsesGPU }
-    var cameraSession: AVCaptureSession { camera.previewSession }
+    var cameraSessionQueue: DispatchQueue { visionService.sessionQueue }
+    var bodyUsesGPU: Bool { visionService.bodyUsesGPU }
+    var cameraSession: AVCaptureSession { visionService.previewSession }
     @Published private(set) var computeSummary = "Apple Vision 自动调度"
     var facialReferenceAvailable: Bool { (monitoringBaseline ?? matchingProfile)?.facialReference != nil }
     var facialMetricsSummary: String {
@@ -103,7 +105,11 @@ final class DiagnosticModel: ObservableObject {
     }
     private let acceleratedDemo = CommandLine.arguments.contains("--ui-smoke")
     private let diagnosticRun = (CommandLine.arguments.contains("--camera-check") || CommandLine.arguments.contains("--session-resume-check"))
-    private let camera = CameraController()
+    let visionService: VisionSensorService
+    private let ownsVisionService: Bool
+    let lifecycleService: SystemLifecycleService
+    private let ownsLifecycleService: Bool
+    weak var chronicleBus: ChronicleBus?
     private var collector: CalibrationCollector?
     private var archiveURL: URL?
     private var tickTimer: Timer?
@@ -111,16 +117,23 @@ final class DiagnosticModel: ObservableObject {
     private var startedAt: Double?
     private var frameTimes: [Double] = []
     private var latencies: [Double] = []
-    private var workspaceObservers: [NSObjectProtocol] = []
-    private var lockObserver: NSObjectProtocol?
-    private var unlockObserver: NSObjectProtocol?
     private var interruption = MonitoringInterruptionState()
     private var resumeWork: DispatchWorkItem?
     private weak var diagnosticWindow: NSWindow?
     private var windowCloseObserver: NSObjectProtocol?
     private var pendingStart = false
 
-    init(demo: Bool = false) {
+    init(
+        demo: Bool = false,
+        vision: VisionSensorService? = nil,
+        lifecycle: SystemLifecycleService? = nil,
+        chronicleBus: ChronicleBus? = nil
+    ) {
+        self.visionService = vision ?? VisionSensorService()
+        self.ownsVisionService = (vision == nil)
+        self.lifecycleService = lifecycle ?? SystemLifecycleService(observeSystem: true)
+        self.ownsLifecycleService = (lifecycle == nil)
+        self.chronicleBus = chronicleBus
         oralSamples = OralSampleStore(persistent: !demo && !CommandLine.arguments.contains("--camera-check") && !CommandLine.arguments.contains("--session-resume-check"))
         do {
             let root = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask,
@@ -140,9 +153,8 @@ final class DiagnosticModel: ObservableObject {
             let report = VisionCompute.report().map { "\($0.key.replacingOccurrences(of: "VNDetect", with: "")): \($0.value.joined(separator: "/"))" }.sorted().joined(separator: " · ")
             DispatchQueue.main.async { self?.computeSummary = "支持的计算设备 · " + report }
         }
-        camera.onStatus = { [weak self] value in
+        visionService.setStatusObserver(id: Self.visionConsumerID) { [weak self] value in
             guard let self else { return }
-            // All CameraController delivery closures are invoked on the main queue.
             self.status = value
             if value == .running {
                 self.pendingStart = false
@@ -160,31 +172,26 @@ final class DiagnosticModel: ObservableObject {
                 self.oralSamples.cancel(); self.refreshReminderPresentation()
             }
         }
-        camera.onFrame = { [weak self] packet in
+        visionService.setFrameObserver(id: Self.visionConsumerID) { [weak self] packet in
             guard let self, !self.isDemo, self.status.isActive else { return }
             self.receive(packet)
         }
-        camera.onFirstVideoFrame = { [weak self] seconds in self?.firstVideoSeconds = seconds }
-        for (name, reason) in [(NSWorkspace.willSleepNotification, MonitoringInterruption.systemSleep),
-                               (NSWorkspace.screensDidSleepNotification, .displaySleep),
-                               (NSWorkspace.sessionDidResignActiveNotification, .sessionInactive)] {
-            workspaceObservers.append(NSWorkspace.shared.notificationCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-                MainActor.assumeIsolated { self?.suspendForSystem(reason) }
-            })
+        visionService.setFirstVideoObserver(id: Self.visionConsumerID) { [weak self] seconds in
+            self?.firstVideoSeconds = seconds
         }
-        for (name, reason) in [(NSWorkspace.didWakeNotification, MonitoringInterruption.systemSleep),
-                               (NSWorkspace.screensDidWakeNotification, .displaySleep),
-                               (NSWorkspace.sessionDidBecomeActiveNotification, .sessionInactive)] {
-            workspaceObservers.append(NSWorkspace.shared.notificationCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-                MainActor.assumeIsolated { self?.resumeFromSystem(reason) }
-            })
+        lifecycleService.setObserver(id: Self.lifecycleObserverID) { [weak self] event in
+            guard let self else { return }
+            switch event {
+            case .systemWillSleep: self.suspendForSystem(.systemSleep)
+            case .displayDidSleep: self.suspendForSystem(.displaySleep)
+            case .sessionDidResignActive: self.suspendForSystem(.sessionInactive)
+            case .systemDidWake: self.resumeFromSystem(.systemSleep)
+            case .displayDidWake: self.resumeFromSystem(.displaySleep)
+            case .sessionDidBecomeActive: self.resumeFromSystem(.sessionInactive)
+            case .screenLocked: self.suspendForSystem(.screenLocked)
+            case .screenUnlocked: self.resumeFromUnlock()
+            }
         }
-        lockObserver = DistributedNotificationCenter.default().addObserver(
-            forName: NSNotification.Name("com.apple.screenIsLocked"), object: nil, queue: .main
-        ) { [weak self] _ in MainActor.assumeIsolated { self?.suspendForSystem(.screenLocked) } }
-        unlockObserver = DistributedNotificationCenter.default().addObserver(
-            forName: NSNotification.Name("com.apple.screenIsUnlocked"), object: nil, queue: .main
-        ) { [weak self] _ in MainActor.assumeIsolated { self?.resumeFromUnlock() } }
         if demo { startDemo() }
     }
 
@@ -299,7 +306,7 @@ final class DiagnosticModel: ObservableObject {
         status = .starting
         settings.resumeOnLaunch = true
         applyReminderResult(reminderEngine.reset())
-        camera.start(backend: bodyBackend)
+        visionService.acquire(request: currentVisionRequest())
     }
     func pause(reason: String = "已停止采集并清除预览画面。") {
         interruption.requestPause(); resumeWork?.cancel()
@@ -308,7 +315,7 @@ final class DiagnosticModel: ObservableObject {
     private func stopCapture(reason: String, saveManualPause: Bool) {
         stopDemo()
         pendingStart = false
-        camera.stop(reason: reason)
+        visionService.release(consumerID: Self.visionConsumerID, reason: reason)
         status = .paused(reason)
         analysisHz = 0
         clearCurrentObservation()
@@ -360,10 +367,13 @@ final class DiagnosticModel: ObservableObject {
         clearDeferredJawNudge()
         presence?.setEventHandler(id: Self.presenceHandlerID, handler: nil)
         presence = nil
-        camera.shutdown()
-        workspaceObservers.forEach(NSWorkspace.shared.notificationCenter.removeObserver)
-        if let lockObserver { DistributedNotificationCenter.default().removeObserver(lockObserver) }
-        if let unlockObserver { DistributedNotificationCenter.default().removeObserver(unlockObserver) }
+        visionService.release(consumerID: Self.visionConsumerID, reason: "坐姿插件已停止。")
+        visionService.setStatusObserver(id: Self.visionConsumerID, handler: nil)
+        visionService.setFrameObserver(id: Self.visionConsumerID, handler: nil)
+        visionService.setFirstVideoObserver(id: Self.visionConsumerID, handler: nil)
+        lifecycleService.setObserver(id: Self.lifecycleObserverID, handler: nil)
+        if ownsVisionService { visionService.shutdown() }
+        if ownsLifecycleService { lifecycleService.shutdown() }
         if let windowCloseObserver { NotificationCenter.default.removeObserver(windowCloseObserver) }
     }
 
@@ -577,11 +587,11 @@ final class DiagnosticModel: ObservableObject {
     private func clearCurrentObservation() { frame = nil; metrics = nil; observationIsFresh = false; monitoringBaseline = nil }
     func setRendering(image: Bool, skeleton: Bool) {
         renderingImageRequested = image; renderingSkeletonRequested = skeleton
-        camera.setRendering(image: image, faceLandmarks: skeleton)
+        visionService.update(request: currentVisionRequest())
         if !image, let existing = frame, existing.image != nil {
             frame = AnalysisPacket(generation: existing.generation, observation: existing.observation, image: nil,
                                    inferenceMilliseconds: existing.inferenceMilliseconds, cameraName: existing.cameraName,
-                                   bodyBackendName: existing.bodyBackendName)
+                                   bodyBackendName: existing.bodyBackendName, ambientLuma: existing.ambientLuma)
         }
     }
     private var effectiveReminderConfiguration: ReminderConfiguration {
@@ -592,19 +602,40 @@ final class DiagnosticModel: ObservableObject {
         }
         return configuration
     }
-    private func configureCameraAnalysis() {
+    private func currentVisionRequest() -> VisionConsumerRequest {
         var tuning = settings.tuning.normalized
         if collector != nil || oralSamples.isRecording { tuning.faceHertz = max(6, tuning.faceHertz) }
-        camera.configureAnalysis(tuning: tuning, hands: settings.handMouthMonitoring,
-            oral: settings.experimentalLipMonitoring || settings.experimentalFaceMonitoring || settings.mouthShiftMonitoring
-                || settings.oralPoseMonitoring || oralSamples.isRecording || collector != nil)
+        return VisionConsumerRequest(
+            id: Self.visionConsumerID,
+            backend: bodyBackend,
+            tuning: tuning,
+            needsHands: settings.handMouthMonitoring,
+            needsOral: settings.experimentalLipMonitoring || settings.experimentalFaceMonitoring || settings.mouthShiftMonitoring
+                || settings.oralPoseMonitoring || oralSamples.isRecording || collector != nil,
+            needsPreviewImage: renderingImageRequested,
+            needsFaceLandmarks: renderingSkeletonRequested,
+            allowPermissionPrompt: true
+        )
+    }
+    private func configureCameraAnalysis() {
+        visionService.update(request: currentVisionRequest())
     }
     private func applyReminderResult(_ result: ReminderResult) {
         pendingRecoveredIDs.formUnion(BubbleSnapshot.recoveredPostureIDs(previous: postureChannels, current: result.channels))
         if monitorState != result.state { monitorState = result.state }
         postureChannels = result.channels
         for event in result.events {
-            if case .correction = event { reminderCount += 1 }
+            if case .correction(let kind) = event {
+                reminderCount += 1
+                chronicleBus?.emit(ChronicleIncomingEvent(
+                    domain: "body",
+                    kind: "posture_correction",
+                    appBundle: "com.kojyufu.mokuku",
+                    appName: "Mokuku",
+                    title: kind.message,
+                    bodyText: monitorDetail ?? ""
+                ))
+            }
         }
     }
     private func refreshReminderPresentation() {
@@ -730,7 +761,7 @@ final class DiagnosticModel: ObservableObject {
 
     func startDemo() {
         oralSamples.cancel()
-        camera.stop(reason: "演示模式：摄像头未启动。")
+        visionService.release(consumerID: Self.visionConsumerID, reason: "演示模式：摄像头未启动。")
         cancelCalibration()
         resetStats()
         isDemo = true; demoPaused = false; startedAt = ProcessInfo.processInfo.systemUptime

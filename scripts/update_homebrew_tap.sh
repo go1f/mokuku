@@ -33,6 +33,7 @@ cask "mokuku" do
   depends_on macos: :sonoma
 
   app "Mokuku.app"
+  binary "#{appdir}/Mokuku.app/Contents/Resources/bin/mokuku-chronicle", target: "mokuku-chronicle"
 
   uninstall quit: "com.kojyufu.mokuku"
 
@@ -49,6 +50,8 @@ cask "mokuku" do
 
     Grant Camera permission to enable posture awareness and Accessibility
     permission if you want window-title-based task thread recall.
+    Both the macOS app and the read-only AI CLI (`mokuku-chronicle`) are installed!
+    Try: `mokuku-chronicle stats --json`
     Future updates are supported directly inside Mokuku Settings -> Updates.
   EOS
 end

@@ -2,6 +2,7 @@
   "schema": 1,
   "extensions": [
     { "id": "posture", "apiVersion": 1 },
-    { "id": "thread", "apiVersion": 1 }
+    { "id": "thread", "apiVersion": 1 },
+    { "id": "chronicle", "apiVersion": 1 }
   ]
 }

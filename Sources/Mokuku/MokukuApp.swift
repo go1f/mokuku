@@ -15,7 +15,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let diagnostics = ["--demo", "--ui-smoke", "--camera-check", "--background-check", "--layout-check"]
         if !args.contains(where: diagnostics.contains) {
             PostureExtension.carryForwardInstallation()
-            let host = CompanionHost(registrations: [PostureExtension.registration, MokukuThread.registration])
+            let host = CompanionHost(registrations: [PostureExtension.registration, MokukuThread.registration, ChronicleExtension.registration])
             self.host = host
             if args.contains("--update-qa") { host.showUpdateSettings() }
             if args.contains("--show-companion") { host.appearance.pet?.showByUser() }
@@ -167,6 +167,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 @main
 enum MokukuApp {
     @MainActor static func main() {
+        if CommandLine.arguments.contains("--chronicle") {
+            ChronicleCLI.run(CommandLine.arguments)
+        }
         if CommandLine.arguments.count > 1, ["--hud-record", "--hud-replay", "--hud-check"].contains(CommandLine.arguments[1]) {
             HUDDiagnosticCLI.run(CommandLine.arguments)
             return
