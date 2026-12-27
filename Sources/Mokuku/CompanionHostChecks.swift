@@ -30,6 +30,19 @@ enum CompanionHostChecks {
     }
 
     private static func check() async throws {
+        let prevWindowHooks = WindowWorkspaceExtension.disableSystemHooksForTesting
+        let prevClipHooks = ClipboardExtension.disableSystemHooksForTesting
+        let prevClipDir = ClipboardExtension.testStorageDirectory
+        let tempClipDir = FileManager.default.temporaryDirectory.appendingPathComponent("mokuku-clip-check-" + UUID().uuidString, isDirectory: true)
+        WindowWorkspaceExtension.disableSystemHooksForTesting = true
+        ClipboardExtension.disableSystemHooksForTesting = true
+        ClipboardExtension.testStorageDirectory = tempClipDir
+        defer {
+            WindowWorkspaceExtension.disableSystemHooksForTesting = prevWindowHooks
+            ClipboardExtension.disableSystemHooksForTesting = prevClipHooks
+            ClipboardExtension.testStorageDirectory = prevClipDir
+            try? FileManager.default.removeItem(at: tempClipDir)
+        }
         let valid = await WindowReader.check()
         try require(valid)
         let eventSourceValid = ContextEventSource.check()
@@ -49,7 +62,18 @@ enum CompanionHostChecks {
         try require(MotionCoordinator.check(), "MotionCoordinator.check failed")
         try require(PostureExtension.registration.builtIn && PostureExtension.registration.symbol == "figure.seated.side")
         try require(MokukuThread.registration.builtIn && MokukuThread.registration.id == "thread" && MokukuThread.registration.title == "刚才干嘛来着？" && MokukuThread.registration.symbol == "sparkles")
+        try require(WindowWorkspaceExtension.registration.builtIn && WindowWorkspaceExtension.registration.id == "window-workspace" && WindowWorkspaceExtension.registration.title == "窗口与速切")
+        try require(ClipboardExtension.registration.builtIn && ClipboardExtension.registration.id == "clipboard-history" && ClipboardExtension.registration.title == "剪贴板")
+        let wsSuite = "mokuku.ws.check." + UUID().uuidString
+        let wsDefaults = UserDefaults(suiteName: wsSuite)!
+        defer { wsDefaults.removePersistentDomain(forName: wsSuite) }
+        let wsSettings = WindowWorkspaceSettings(defaults: wsDefaults)
+        try require(wsSettings.appToggles.allSatisfy { $0.hotkey == nil }, "Default app toggle slots must have no pre-bound hotkeys")
+        let clipDefaults = UserDefaults(suiteName: wsSuite)!
+        let clipSettings = ClipboardSettings(defaults: clipDefaults)
+        try require(clipSettings.hotkey == .cmdShiftC && clipSettings.autoPasteOnSelect)
         try await checkHUD()
+        try await checkNewExtensions(defaults: wsDefaults, storageDir: tempClipDir)
         let suite = "mokuku.check." + UUID().uuidString
         let defaults = UserDefaults(suiteName: suite)!
         defer { defaults.removePersistentDomain(forName: suite) }
@@ -530,5 +554,49 @@ enum CompanionHostChecks {
             }
             try NativeViewRender.png(pair, size: CGSize(width: (HUDLayout.baseSize.width + 32) * 2 + 16, height: HUDLayout.baseSize.height + 32), to: URL(fileURLWithPath: path + ".pair.png"))
         }
+    }
+
+    private static func checkNewExtensions(defaults: UserDefaults, storageDir: URL) async throws {
+        let catalogData = Data(#"{"schema":1,"extensions":[{"id":"posture","apiVersion":1},{"id":"thread","apiVersion":1},{"id":"window-workspace","apiVersion":1},{"id":"clipboard-history","apiVersion":1}]}"#.utf8)
+        let parsedCatalog = try ExtensionCatalog.decode(catalogData)
+        try require(parsedCatalog.extensions.count == 4)
+
+        let localHost = CompanionHost(
+            registrations: [WindowWorkspaceExtension.registration, ClipboardExtension.registration],
+            defaults: defaults,
+            presentsOnScreen: false,
+            fetchCatalog: { parsedCatalog }
+        )
+        defer { localHost.shutdown() }
+
+        let mgr = localHost.extensions
+        mgr.installAndEnable(WindowWorkspaceExtension.id)
+        mgr.installAndEnable(ClipboardExtension.id)
+        try require(mgr.active[WindowWorkspaceExtension.id]?.configuration != nil)
+        try require(mgr.active[ClipboardExtension.id]?.configuration != nil)
+
+        let wsMenu = mgr.active[WindowWorkspaceExtension.id]?.makeMenu?()
+        try require(wsMenu != nil && wsMenu!.items.contains(where: { $0.title == "打开窗口与标签速切" }))
+        let clipMenu = mgr.active[ClipboardExtension.id]?.makeMenu?()
+        try require(clipMenu != nil && clipMenu!.items.contains(where: { $0.title == "打开剪贴板历史" }))
+
+        let wsInstance = WindowWorkspaceExtension(defaults: defaults, openSettings: {})
+        wsInstance.start()
+        defer { wsInstance.stop() }
+        let wsConfigView = NSHostingView(rootView: WindowWorkspaceSettingsView(ext: wsInstance))
+        wsConfigView.frame = NSRect(x: 0, y: 0, width: 520, height: 600)
+        wsConfigView.layoutSubtreeIfNeeded()
+
+        let clipInstance = ClipboardExtension(defaults: defaults, storageDirectory: storageDir, openSettings: {})
+        clipInstance.start()
+        defer { clipInstance.stop() }
+        let clipConfigView = NSHostingView(rootView: ClipboardSettingsView(ext: clipInstance))
+        clipConfigView.frame = NSRect(x: 0, y: 0, width: 520, height: 420)
+        clipConfigView.layoutSubtreeIfNeeded()
+
+        mgr.setEnabled(false, for: WindowWorkspaceExtension.id)
+        mgr.setEnabled(false, for: ClipboardExtension.id)
+        try require(mgr.active[WindowWorkspaceExtension.id] == nil)
+        try require(mgr.active[ClipboardExtension.id] == nil)
     }
 }

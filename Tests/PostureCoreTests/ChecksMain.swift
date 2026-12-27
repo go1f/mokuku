@@ -43,6 +43,7 @@ struct ChecksMain {
         let updates = UpdateChecks()
         let sessions = SessionChecks()
         let banners = BannerChecks()
+        let workspaceClipboard = WorkspaceClipboardChecks()
         let checks: [(String, () throws -> Void)] = [
             ("pixel angle and endpoint order", suite.testNonSquareImageShoulderAngleAndEndpointOrder),
             ("shoulder angle wrap", suite.testShoulderDeviationWrapsAcrossNinetyDegrees),
@@ -154,7 +155,12 @@ struct ChecksMain {
             ("recovery cannot reset click quiet period", banners.recoveryAndReset),
             ("single-screen island respects cutout", banners.notchedPlacement),
             ("non-notched single screen moves above old banner", banners.flatPlacement),
-            ("multi-screen reminder stays below menu", banners.multiScreenPlacement)
+            ("multi-screen reminder stays below menu", banners.multiScreenPlacement),
+            ("hotkey spec display and codable roundtrip", workspaceClipboard.hotkeySpecAndCodable),
+            ("window tiling coordinates cycle and cross-display", workspaceClipboard.windowTilingCoordinatesAndCycle),
+            ("window undo history dedup and cap", workspaceClipboard.windowUndoHistoryDedupAndCap),
+            ("switcher MRU chrome tab merge and search", workspaceClipboard.switcherMRUAndChromeParsing),
+            ("clipboard store dedup pin prune and persistence", workspaceClipboard.clipboardStoreDedupPinAndPersistence)
         ]
         for (name, check) in checks { try check(); print("PASS: \(name)") }
         print("\(checks.count) / \(checks.count) core checks passed")

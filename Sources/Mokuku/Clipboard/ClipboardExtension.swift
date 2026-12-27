@@ -1,0 +1,111 @@
+import AppKit
+import PostureCore
+import SwiftUI
+
+/// 插件 2「剪贴板」入口：极简本地剪贴板历史，支持纯文本、图片与文件快速搜索与一键粘贴。
+@MainActor
+final class ClipboardExtension: NSObject {
+    static let id = "clipboard-history"
+    static let title = "剪贴板"
+    static var testStorageDirectory: URL?
+    nonisolated(unsafe) static var disableSystemHooksForTesting = false
+
+    let settings: ClipboardSettings
+    let monitor: ClipboardMonitor
+    let panelController: ClipboardPanelController
+    private let openSettingsAction: () -> Void
+    private var menu = NSMenu(title: title)
+
+    static var defaultStorageDirectory: URL {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+        return base
+            .appendingPathComponent("Mokuku", isDirectory: true)
+            .appendingPathComponent("clipboard", isDirectory: true)
+    }
+
+    static var registration: ExtensionRegistration {
+        ExtensionRegistration(
+            id: id,
+            title: title,
+            detail: "极简本地剪贴板历史，支持文本、图片与文件快速搜索与一键粘贴。",
+            symbol: "doc.on.clipboard",
+            builtIn: true
+        ) { context in
+            let dir = ClipboardExtension.testStorageDirectory ?? ClipboardExtension.defaultStorageDirectory
+            let ext = ClipboardExtension(storageDirectory: dir, openSettings: context.openSettings)
+            ext.start()
+            return ActiveExtension(
+                configuration: { AnyView(ClipboardSettingsView(ext: ext)) },
+                makeMenu: { ext.rebuildMenu() },
+                stop: { ext.stop() }
+            )
+        }
+    }
+
+    init(
+        defaults: UserDefaults = .standard,
+        storageDirectory: URL,
+        openSettings: @escaping () -> Void
+    ) {
+        self.settings = ClipboardSettings(defaults: defaults)
+        self.monitor = ClipboardMonitor(settings: settings, storageDirectory: storageDirectory)
+        self.panelController = ClipboardPanelController(monitor: monitor, settings: settings)
+        self.openSettingsAction = openSettings
+        super.init()
+        settings.onDidChange = { [weak self] in
+            self?.registerHotkey()
+            self?.monitor.applySettings()
+        }
+    }
+
+    func start() {
+        registerHotkey()
+        monitor.start()
+    }
+
+    func stop() {
+        GlobalHotkeyCenter.shared.unregisterAll(owner: Self.id)
+        monitor.stop()
+        panelController.hide()
+    }
+
+    func registerHotkey() {
+        let center = GlobalHotkeyCenter.shared
+        center.unregisterAll(owner: Self.id)
+        guard !Self.disableSystemHooksForTesting, let spec = settings.hotkey else { return }
+        center.register(owner: Self.id, id: "clipboard.open", label: "打开剪贴板历史", spec: spec) { [weak self] in
+            self?.panelController.toggle()
+        }
+    }
+
+    func conflictDescription(for spec: HotkeySpec) -> String? {
+        GlobalHotkeyCenter.shared.conflictDescription(for: spec, excludingOwner: Self.id, excludingID: "clipboard.open")
+    }
+
+    func rebuildMenu() -> NSMenu {
+        menu.removeAllItems()
+        let openItem = menu.addItem(withTitle: "打开剪贴板历史", action: #selector(openHistory), keyEquivalent: "")
+        openItem.target = self
+        menu.addItem(.separator())
+
+        let clearItem = menu.addItem(withTitle: "清空非置顶历史", action: #selector(clearUnpinned), keyEquivalent: "")
+        clearItem.target = self
+
+        menu.addItem(.separator())
+        let settingsItem = menu.addItem(withTitle: "剪贴板设置…", action: #selector(openSettings), keyEquivalent: "")
+        settingsItem.target = self
+        return menu
+    }
+
+    @objc private func openHistory() {
+        panelController.show()
+    }
+
+    @objc private func clearUnpinned() {
+        monitor.clear(keepPinned: true)
+    }
+
+    @objc private func openSettings() {
+        openSettingsAction()
+    }
+}
