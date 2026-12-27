@@ -15,11 +15,21 @@ struct PetMenuPresentation: Equatable {
     var onOpenMonitor: () -> Void = {}
     var onVisibilityChanged: () -> Void = {}
     var onReminderChanged: ([String]) -> Void = { _ in }
-    var onHUDInterrupted: () -> Void = {}
-    var contextMenuProvider: (() -> [NSMenuItem])? {
-        get { catView?.onContextMenu }
-        set { catView?.onContextMenu = newValue }
+    var onHUDInterrupted: () -> Void {
+        get { hudInterruptedObservers["legacy"] ?? {} }
+        set { hudInterruptedObservers["legacy"] = newValue }
     }
+    var contextMenuProvider: (() -> [NSMenuItem])? {
+        get { contextMenuProviders["legacy"] }
+        set {
+            if let newValue { contextMenuProviders["legacy"] = newValue }
+            else { contextMenuProviders.removeValue(forKey: "legacy") }
+        }
+    }
+    private var hudInterruptedObservers: [String: @MainActor () -> Void] = [:]
+    private var contextMenuProviders: [String: @MainActor () -> [NSMenuItem]] = [:]
+    private var visibilityObservers: [String: @MainActor (Bool) -> Void] = [:]
+    private var lastReportedHiddenOrTucked: Bool?
     private(set) var visibleReminderMessages: [String] = []
     private var hudBubbleSuppressed = false
     // The same panel flies to the task. Its temporary frame never becomes
@@ -106,6 +116,7 @@ struct PetMenuPresentation: Equatable {
         catView.onPress = { [weak self] point in self?.capturePress(at:point) }
         catView.onMove = { [weak self] point, finished in self?.move(point,finished:finished) }
         if allowsHiding { catView.onHide = { [weak self] in self?.hideByUser() } }
+        catView.onContextMenu = { [weak self] in self?.mergedContextMenuItems() ?? [] }
         catView.onInteraction = { [weak self] in self?.updateRotation(); self?.ensureTimer() }
         cat.contentView = catView
         motion = MotionCoordinator { [weak self] now in
@@ -156,8 +167,41 @@ struct PetMenuPresentation: Equatable {
     }
     private func publishState() {
         let state = menuPresentation
+        let hiddenOrTucked = isHiddenOrTucked
+        if hiddenOrTucked != lastReportedHiddenOrTucked {
+            lastReportedHiddenOrTucked = hiddenOrTucked
+            let keys = visibilityObservers.keys.sorted()
+            for key in keys { visibilityObservers[key]?(hiddenOrTucked) }
+        }
         guard state != lastMenuPresentation else { return }
         lastMenuPresentation = state; onVisibilityChanged()
+    }
+    func setVisibilityObserver(id: String, handler: (@MainActor (Bool) -> Void)?) {
+        if let handler { visibilityObservers[id] = handler }
+        else { visibilityObservers.removeValue(forKey: id) }
+    }
+    func setContextMenuProvider(id: String, provider: (@MainActor () -> [NSMenuItem])?) {
+        if let provider { contextMenuProviders[id] = provider }
+        else { contextMenuProviders.removeValue(forKey: id) }
+    }
+    func setHUDInterruptedObserver(id: String, handler: (@MainActor () -> Void)?) {
+        if let handler { hudInterruptedObservers[id] = handler }
+        else { hudInterruptedObservers.removeValue(forKey: id) }
+    }
+    func mergedContextMenuItems() -> [NSMenuItem] {
+        var result: [NSMenuItem] = []
+        for key in contextMenuProviders.keys.sorted() {
+            let group = contextMenuProviders[key]?() ?? []
+            guard !group.isEmpty else { continue }
+            if !result.isEmpty { result.append(.separator()) }
+            result.append(contentsOf: group)
+        }
+        return result
+    }
+    private func notifyHUDInterrupted() {
+        for key in hudInterruptedObservers.keys.sorted() {
+            hudInterruptedObservers[key]?()
+        }
     }
     private func showCat() { if presentsOnScreen { cat.orderFrontRegardless() } }
     private func configure(_ panel: NSPanel) {
@@ -171,6 +215,9 @@ struct PetMenuPresentation: Equatable {
     }
     private func overlap(_ a: CGRect,_ b: CGRect) -> CGFloat { let i = a.intersection(b); return i.isNull ? 0 : i.width*i.height }
     var userHidden: Bool { hidden }
+    var isHiddenOrTucked: Bool {
+        hidden || !allowsDisplay || (behavior.edge != nil && !hoverPeeking) || (suppressed && !fullScreenPinned)
+    }
     func useArtwork(_ artwork: CompanionArtwork) {
         catView.artwork = artwork
         cat.title = "Mokuku " + artwork.title
@@ -366,7 +413,7 @@ struct PetMenuPresentation: Equatable {
     }
     func present(_ alerts: [BubbleMessage],text: String) {
         lastMessages = alerts; lastText = text; lastPresentation = ProcessInfo.processInfo.systemUptime
-        guard enabled && allowsDisplay && (!suppressed || fullScreenPinned) && behavior.edge == nil && !dragging else { clearBubbleWindows(); return }
+        guard enabled && allowsDisplay && (!suppressed || fullScreenPinned) && !dragging else { clearBubbleWindows(); return }
         let items: [(String,String,Bool,Bool)] = alerts.isEmpty ? (text.isEmpty ? [] : [("nudge",text,false,false)]) : alerts.map { ($0.id,$0.message,$0.recovering,$0.resolved) }
         let ids = Set(items.map { $0.0 })
         for id in order where !ids.contains(id) { bubbles[id]?.0.orderOut(nil); bubbles[id] = nil }
@@ -633,7 +680,7 @@ struct PetMenuPresentation: Equatable {
             setFlightFrame(home)
             catView.face(behavior.mirrored, animated: false)
         }
-        onHUDInterrupted()
+        notifyHUDInterrupted()
         setHUDBubbleSuppressed(false)
     }
 
@@ -749,7 +796,7 @@ struct PetMenuPresentation: Equatable {
         pointerDrag = PetPointerDrag(pointer:point,origin:cat.frame.origin)
     }
     private func layout() {
-        guard behavior.edge == nil, let screen = screenForCat() else { return }
+        guard (!suppressed || fullScreenPinned), !hidden, allowsDisplay, let screen = screenForCat() else { return }
         let area = screen.visibleFrame.insetBy(dx:6,dy:6)
         if lastArea != area { stableFrames = [:] }
         else if lastCatFrame != cat.frame {

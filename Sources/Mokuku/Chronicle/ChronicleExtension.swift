@@ -1,12 +1,14 @@
 import AppKit
 import AVFoundation
-import SwiftUI
+import ImageIO
 import PostureCore
+import SwiftUI
+import Vision
 
 /// 「录己（Chronicle）」：纯粹给 AI 读的静默个人上下文底座。
 /// - 零主界面、零监控仪表盘、零弹窗打扰；
-/// - 复用宿主共享 `VisionSensorService`、`WorkspaceSensorService`、`SystemLifecycleService` 与 `ChronicleBus`；
-/// - 通过原生 SQLite3 + FTS5（`0o600`）与低分辨率 HEIC 关键帧归档 L1 生理特征 + L2 工作流事件。
+/// - 复用宿主共享 `VisionSensorService`、`WorkspaceSensorService`、`ClipboardSensorService`、`InputSensorService`、`SystemLifecycleService` 与 `ChronicleBus`；
+/// - 通过原生 SQLite3 + FTS5（`0o600`）与低分辨率 HEIC 关键帧归档 L1 生理特征 + L2 工作流事件 + L3 全量脱敏输入/剪贴板/OCR。
 @MainActor
 enum ChronicleExtension {
     static let id = "chronicle"
@@ -17,7 +19,7 @@ enum ChronicleExtension {
         ExtensionRegistration(
             id: id,
             title: title,
-            detail: "纯粹给 AI 读的静默底座：本地 SQLite + FTS5 + 关键帧归档生理与注意力全量事件，附只读 CLI。",
+            detail: "纯粹给 AI 读的静默底座：本地 SQLite + FTS5 + 关键帧归档生理、注意力与脱敏全量输入，附只读 CLI。",
             symbol: "cylinder.split.1x2",
             builtIn: true
         ) { context in
@@ -25,9 +27,12 @@ enum ChronicleExtension {
             let controller = ChronicleController(
                 vision: context.vision,
                 workspace: context.workspace,
+                clipboard: context.clipboard,
+                input: context.input,
                 lifecycle: context.lifecycle,
                 presence: context.presence,
                 chronicleBus: context.chronicleBus,
+                defaults: context.defaults,
                 databaseURL: dir?.appendingPathComponent("chronicle.db"),
                 blobsURL: dir?.appendingPathComponent("chronicle-blobs", isDirectory: true)
             )
@@ -41,16 +46,28 @@ enum ChronicleExtension {
     }
 }
 
+@objc(MokukuChroniclePluginModule)
+@MainActor
+final class ChroniclePluginModule: MokukuPluginModule {
+    override class var sortOrder: Int { 50 }
+    override class func makeRegistration() -> ExtensionRegistration {
+        ChronicleExtension.registration
+    }
+}
+
 @MainActor
 final class ChronicleController: ObservableObject {
     private static let consumerID = "chronicle"
     private static let bodyFlushInterval: Double = 30.0
     private static let eventKeyframeCooldown: Double = 45.0
+    private static let ocrQueue = DispatchQueue(label: "com.kojyufu.mokuku.chronicle.ocr", qos: .utility)
 
     let store: ChronicleStore
     private let defaults: UserDefaults
     private let vision: VisionSensorService
     private let workspace: WorkspaceSensorService
+    private let clipboard: ClipboardSensorService
+    private let input: InputSensorService
     private let lifecycle: SystemLifecycleService
     private let presence: CompanionPresenceHub
     private let chronicleBus: ChronicleBus
@@ -63,6 +80,7 @@ final class ChronicleController: ObservableObject {
     private var lastPrunedDay: String = ""
     private var lastActiveApp: String = ""
     private var lastActiveTitle: String = ""
+    private var lastClipboardHash: String = ""
     private var lastWasStrained: Bool = false
 
     // 30 秒生理特征聚合桶（绝不按 6Hz 写库）
@@ -128,12 +146,38 @@ final class ChronicleController: ObservableObject {
         }
     }
 
+    @Published var recordInputTelemetry: Bool {
+        didSet {
+            guard oldValue != recordInputTelemetry else { return }
+            defaults.set(recordInputTelemetry, forKey: "chronicle.recordInputTelemetry")
+            syncInputLease()
+        }
+    }
+
+    @Published var recordClipboard: Bool {
+        didSet {
+            guard oldValue != recordClipboard else { return }
+            defaults.set(recordClipboard, forKey: "chronicle.recordClipboard")
+            syncClipboardLease()
+        }
+    }
+
+    @Published var recordClipboardImageOCR: Bool {
+        didSet {
+            guard oldValue != recordClipboardImageOCR else { return }
+            defaults.set(recordClipboardImageOCR, forKey: "chronicle.recordClipboardImageOCR")
+        }
+    }
+
+    @Published private(set) var hasInputMonitoringAccess: Bool = false
     @Published private(set) var stats: ChronicleStats = .empty
     @Published private(set) var actionNotice: String = ""
 
     init(
         vision: VisionSensorService,
         workspace: WorkspaceSensorService,
+        clipboard: ClipboardSensorService,
+        input: InputSensorService,
         lifecycle: SystemLifecycleService,
         presence: CompanionPresenceHub,
         chronicleBus: ChronicleBus,
@@ -143,6 +187,8 @@ final class ChronicleController: ObservableObject {
     ) {
         self.vision = vision
         self.workspace = workspace
+        self.clipboard = clipboard
+        self.input = input
         self.lifecycle = lifecycle
         self.presence = presence
         self.chronicleBus = chronicleBus
@@ -155,6 +201,10 @@ final class ChronicleController: ObservableObject {
         self.keyframeRetentionDays = defaults.object(forKey: "chronicle.keyframeRetentionDays") as? Int ?? 30
         self.recordWorkspaceEvents = defaults.object(forKey: "chronicle.recordWorkspaceEvents") as? Bool ?? true
         self.allowBackgroundCamera = defaults.object(forKey: "chronicle.allowBackgroundCamera") as? Bool ?? false
+        self.recordInputTelemetry = defaults.object(forKey: "chronicle.recordInputTelemetry") as? Bool ?? true
+        self.recordClipboard = defaults.object(forKey: "chronicle.recordClipboard") as? Bool ?? true
+        self.recordClipboardImageOCR = defaults.object(forKey: "chronicle.recordClipboardImageOCR") as? Bool ?? true
+        self.hasInputMonitoringAccess = InputSensorService.hasListenEventAccess
         rebuildMenu()
     }
 
@@ -180,9 +230,24 @@ final class ChronicleController: ObservableObject {
         workspace.setObserver(id: Self.consumerID) { [weak self] obs in
             self?.handleWorkspaceObservation(obs)
         }
+        clipboard.setObserver(id: Self.consumerID) { [weak self] event in
+            self?.handleClipboardEvent(event)
+        }
+        input.setUtteranceObserver(id: Self.consumerID) { [weak self] utterance in
+            self?.handleUtterance(utterance)
+        }
+        input.setRhythmObserver(id: Self.consumerID) { [weak self] rhythm in
+            self?.handleInputRhythm(rhythm)
+        }
+        input.setPasteShortcutObserver(id: Self.consumerID) { [weak self] paste in
+            self?.handlePasteShortcut(paste)
+        }
 
         syncVisionLease()
         syncWorkspaceLease()
+        syncClipboardLease()
+        syncInputLease()
+        refreshInputMonitoringPermission()
         refreshStats()
 
         tickTask = Task { [weak self] in
@@ -205,9 +270,28 @@ final class ChronicleController: ObservableObject {
         presence.setEventHandler(id: Self.consumerID, handler: nil)
         vision.setFrameObserver(id: Self.consumerID, handler: nil)
         workspace.setObserver(id: Self.consumerID, handler: nil)
+        clipboard.setObserver(id: Self.consumerID, handler: nil)
+        input.setUtteranceObserver(id: Self.consumerID, handler: nil)
+        input.setRhythmObserver(id: Self.consumerID, handler: nil)
+        input.setPasteShortcutObserver(id: Self.consumerID, handler: nil)
 
         vision.release(consumerID: Self.consumerID)
         workspace.release(consumerID: Self.consumerID)
+        clipboard.release(consumerID: Self.consumerID)
+        input.release(consumerID: Self.consumerID)
+    }
+
+    func refreshInputMonitoringPermission() {
+        hasInputMonitoringAccess = InputSensorService.hasListenEventAccess
+        if started {
+            syncInputLease()
+        }
+    }
+
+    func requestInputMonitoringAccess() {
+        InputSensorService.requestListenEventAccess()
+        InputSensorService.openInputMonitoringSettings()
+        refreshInputMonitoringPermission()
     }
 
     func refreshStats() {
@@ -287,6 +371,169 @@ final class ChronicleController: ObservableObject {
         } else {
             workspace.release(consumerID: Self.consumerID)
         }
+    }
+
+    private func syncClipboardLease() {
+        guard started else { return }
+        if recordClipboard {
+            clipboard.acquire(consumerID: Self.consumerID)
+        } else {
+            clipboard.release(consumerID: Self.consumerID)
+        }
+    }
+
+    private func syncInputLease() {
+        guard started else { return }
+        input.acquire(
+            consumerID: Self.consumerID,
+            captureUtterances: recordInputTelemetry,
+            captureRhythm: recordInputTelemetry
+        )
+    }
+
+    // MARK: - V2.5.0 L3 全量脱敏输入 / 剪贴板 / OCR 采集
+
+    private func handleUtterance(_ u: CommittedUtterance) {
+        guard started, recordInputTelemetry else { return }
+        enqueue(ChronicleIncomingEvent(
+            domain: "input",
+            kind: "utterance",
+            appBundle: u.appBundle,
+            appName: u.appName,
+            title: "文本输入",
+            bodyText: u.text,
+            durationSeconds: u.durationSeconds,
+            metadataJSON: "{\"source\":\"\(u.source)\",\"chars\":\(u.characterCount),\"redacted\":\(u.redactedCount)}"
+        ))
+    }
+
+    private func handleInputRhythm(_ rhythm: InputRhythmSummary) {
+        guard started, recordInputTelemetry else { return }
+        let json: String
+        if let data = try? JSONEncoder().encode(rhythm), let str = String(data: data, encoding: .utf8) {
+            json = str
+        } else {
+            json = "{}"
+        }
+        enqueue(ChronicleIncomingEvent(
+            domain: "input",
+            kind: "rhythm_30s",
+            appBundle: "com.kojyufu.mokuku",
+            appName: "Mokuku",
+            title: "keys=\(rhythm.keystrokes) bs=\(rhythm.backspaces) clicks=\(rhythm.mouseClicks)",
+            durationSeconds: rhythm.durationSeconds,
+            metadataJSON: json
+        ))
+    }
+
+    private func handlePasteShortcut(_ paste: PasteShortcutEvent) {
+        guard started, recordInputTelemetry || recordClipboard else { return }
+        enqueue(ChronicleIncomingEvent(
+            timestamp: paste.timestamp,
+            domain: "input",
+            kind: "clipboard_paste",
+            appBundle: paste.appBundle,
+            appName: paste.appName,
+            title: paste.windowTitle.isEmpty ? "⌘V 粘贴" : paste.windowTitle,
+            metadataJSON: "{\"hash\":\"\(lastClipboardHash)\"}"
+        ))
+    }
+
+    private func handleClipboardEvent(_ event: ClipboardSensorEvent) {
+        guard started, recordClipboard else { return }
+        // 默认严格跳过密码管理器 ConcealedType / TransientType
+        guard !event.isConcealed && !event.isTransient else { return }
+        lastClipboardHash = event.contentHash
+
+        switch event.kind {
+        case .text:
+            guard let text = event.text, !text.isEmpty else { return }
+            let redacted = SecretRedactor.redact(String(text.prefix(2048)))
+            enqueue(ChronicleIncomingEvent(
+                timestamp: event.timestamp,
+                domain: "input",
+                kind: "clipboard_copy",
+                appBundle: event.sourceBundleID ?? "",
+                appName: event.sourceAppName ?? "",
+                title: "剪贴板文本",
+                bodyText: redacted.text,
+                metadataJSON: "{\"hash\":\"\(event.contentHash)\",\"bytes\":\(event.byteSize),\"redacted\":\(redacted.redactedCount)}"
+            ))
+
+        case .files:
+            let names = (event.filePaths ?? []).map { URL(fileURLWithPath: $0).lastPathComponent }
+            let count = names.count
+            enqueue(ChronicleIncomingEvent(
+                timestamp: event.timestamp,
+                domain: "input",
+                kind: "clipboard_copy",
+                appBundle: event.sourceBundleID ?? "",
+                appName: event.sourceAppName ?? "",
+                title: "剪贴板文件 (\(count))",
+                bodyText: names.joined(separator: ", "),
+                metadataJSON: "{\"hash\":\"\(event.contentHash)\",\"count\":\(count),\"bytes\":\(event.byteSize)}"
+            ))
+
+        case .image:
+            let w = event.imageWidth ?? 0
+            let h = event.imageHeight ?? 0
+            enqueue(ChronicleIncomingEvent(
+                timestamp: event.timestamp,
+                domain: "input",
+                kind: "clipboard_copy",
+                appBundle: event.sourceBundleID ?? "",
+                appName: event.sourceAppName ?? "",
+                title: "剪贴板图片 (\(w)×\(h))",
+                metadataJSON: "{\"hash\":\"\(event.contentHash)\",\"width\":\(w),\"height\":\(h),\"bytes\":\(event.byteSize)}"
+            ))
+            guard recordClipboardImageOCR,
+                  let pngData = event.pngData,
+                  w >= 32, h >= 32, w <= 4096, h <= 4096 else {
+                return
+            }
+            let appBundle = event.sourceBundleID ?? ""
+            let appName = event.sourceAppName ?? ""
+            let contentHash = event.contentHash
+            let ts = event.timestamp
+            Self.ocrQueue.async { [weak self] in
+                guard let recognized = Self.recognizeText(from: pngData), !recognized.isEmpty else { return }
+                let redacted = SecretRedactor.redact(String(recognized.prefix(2048)))
+                guard !redacted.text.isEmpty else { return }
+                Task { @MainActor [weak self] in
+                    self?.enqueue(ChronicleIncomingEvent(
+                        timestamp: ts,
+                        domain: "input",
+                        kind: "clipboard_image_ocr",
+                        appBundle: appBundle,
+                        appName: appName,
+                        title: "截图 OCR",
+                        bodyText: redacted.text,
+                        metadataJSON: "{\"hash\":\"\(contentHash)\",\"redacted\":\(redacted.redactedCount)}"
+                    ))
+                }
+            }
+        }
+    }
+
+    private nonisolated static func recognizeText(from pngData: Data) -> String? {
+        guard let source = CGImageSourceCreateWithData(pngData as CFData, nil),
+              let cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
+            return nil
+        }
+        let request = VNRecognizeTextRequest()
+        request.recognitionLevel = .accurate
+        request.usesLanguageCorrection = true
+        request.recognitionLanguages = ["zh-Hans", "en-US"]
+        let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
+        do {
+            try handler.perform([request])
+        } catch {
+            return nil
+        }
+        let lines = (request.results ?? [])
+            .compactMap { $0.topCandidates(1).first?.string.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        return lines.isEmpty ? nil : lines.joined(separator: "\n")
     }
 
     private func handleLifecycle(_ event: SystemLifecycleEvent) {
@@ -530,6 +777,36 @@ struct ChronicleSettings: View {
                 Stepper("关键帧滚动保留：\(controller.keyframeRetentionDays) 天", value: $controller.keyframeRetentionDays, in: 1...365)
             }
 
+            Section("L3 全量输入采集（默认脱敏护栏）") {
+                Toggle("归档键盘语句与输入节奏（30 秒聚合）", isOn: $controller.recordInputTelemetry)
+                Toggle("归档剪贴板内容并关联 ⌘V 粘贴目标", isOn: $controller.recordClipboard)
+                Toggle("识别剪贴板图片文字（本地 Vision OCR）", isOn: $controller.recordClipboardImageOCR)
+                    .disabled(!controller.recordClipboard)
+
+                LabeledContent("输入监控权限") {
+                    HStack(spacing: 8) {
+                        Text(controller.hasInputMonitoringAccess ? "已授权" : "未授权")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(controller.hasInputMonitoringAccess ? .green : .secondary)
+                        if !controller.hasInputMonitoringAccess {
+                            Button("前往授权输入监控") {
+                                controller.requestInputMonitoringAccess()
+                            }
+                        }
+                        Button("刷新") {
+                            controller.refreshInputMonitoringPermission()
+                        }
+                    }
+                }
+
+                Text("默认自动跳过密码框（IsSecureEventInputEnabled）、跳过密码管理器隐藏剪贴板（ConcealedType），并对 API Key / JWT / 私钥自动脱敏。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            .onAppear {
+                controller.refreshInputMonitoringPermission()
+            }
+
             Section("本机存储与统计") {
                 LabeledContent("事件总数（近 30 天）", value: "\(controller.stats.totalEvents) 条")
                 LabeledContent("关键帧数（近 30 天）", value: "\(controller.stats.totalKeyframes) 张")
@@ -543,7 +820,7 @@ struct ChronicleSettings: View {
             }
 
             Section("AI 只读查询入口（CLI）") {
-                Text(verbatim: "mokuku-chronicle stats --json\nmokuku-chronicle timeline --date YYYY-MM-DD --json\nmokuku-chronicle query \"飞书\" --days 7 --json\nmokuku-chronicle keyframes --json\nmokuku-chronicle export --days 7 --format markdown")
+                Text(verbatim: "mokuku-chronicle stats --json\nmokuku-chronicle timeline --domain input --limit 20 --json\nmokuku-chronicle query \"飞书\" --days 7 --json\nmokuku-chronicle keyframes --json\nmokuku-chronicle export --days 7 --format markdown")
                     .font(.system(.caption, design: .monospaced))
                     .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)

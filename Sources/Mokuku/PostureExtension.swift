@@ -51,3 +51,12 @@ enum PostureExtension {
         defaults.removeObject(forKey: previousKey)
     }
 }
+
+@objc(MokukuPosturePluginModule)
+@MainActor
+final class PosturePluginModule: MokukuPluginModule {
+    override class var sortOrder: Int { 10 }
+    override class func makeRegistration() -> ExtensionRegistration {
+        PostureExtension.registration
+    }
+}

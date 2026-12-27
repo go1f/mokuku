@@ -85,11 +85,14 @@ final class CompanionHost: NSObject, ObservableObject {
     var settingsWindow: NSWindow? { settings.window }
     let output: ReminderPanelController
     let bubbles: BubbleHub
-    let presence: CompanionPresenceHub
-    let lifecycle: SystemLifecycleService
-    let vision: VisionSensorService
-    let workspace: WorkspaceSensorService
-    let chronicleBus: ChronicleBus
+    let services: HostServices
+    var presence: CompanionPresenceHub { services.presence }
+    var lifecycle: SystemLifecycleService { services.lifecycle }
+    var vision: VisionSensorService { services.vision }
+    var workspace: WorkspaceSensorService { services.workspace }
+    var clipboard: ClipboardSensorService { services.clipboard }
+    var input: InputSensorService { services.input }
+    var chronicleBus: ChronicleBus { services.chronicleBus }
     let appearance: CompanionAppearance
     let extensions: ExtensionManager
     let updater: AppUpdater
@@ -108,22 +111,14 @@ final class CompanionHost: NSObject, ObservableObject {
         let output = ReminderPanelController(router: DisplayRouter(), presentsOnScreen: presentsOnScreen, hosted: true)
         self.output = output
         bubbles = BubbleHub(renderer: output)
-        presence = CompanionPresenceHub(defaults: defaults)
-        lifecycle = SystemLifecycleService(observeSystem: presentsOnScreen)
-        vision = VisionSensorService()
-        workspace = WorkspaceSensorService()
-        chronicleBus = ChronicleBus()
+        services = HostServices(defaults: defaults, observeSystem: presentsOnScreen)
         updater = AppUpdater(enabled: presentsOnScreen)
         appearance = CompanionAppearance(output: output, defaults: defaults, presentsOnScreen: presentsOnScreen)
         extensions = ExtensionManager(
             registrations: registrations,
             defaults: defaults,
             bubbles: bubbles,
-            presence: presence,
-            lifecycle: lifecycle,
-            vision: vision,
-            workspace: workspace,
-            chronicleBus: chronicleBus,
+            services: services,
             fetchCatalog: fetchCatalog
         )
         super.init()
@@ -230,10 +225,7 @@ final class CompanionHost: NSObject, ObservableObject {
     func shutdown() {
         settings.close()
         extensions.shutdown()
-        workspace.shutdown()
-        vision.shutdown()
-        lifecycle.shutdown()
-        chronicleBus.shutdown()
+        services.shutdown()
         appearance.deactivate()
         output.shutdown()
         statusMenu.removeAllItems()

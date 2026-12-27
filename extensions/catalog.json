@@ -3,6 +3,8 @@
   "extensions": [
     { "id": "posture", "apiVersion": 1 },
     { "id": "thread", "apiVersion": 1 },
+    { "id": "window-workspace", "apiVersion": 1 },
+    { "id": "clipboard-history", "apiVersion": 1 },
     { "id": "chronicle", "apiVersion": 1 }
   ]
 }

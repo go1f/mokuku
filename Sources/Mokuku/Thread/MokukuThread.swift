@@ -1,4 +1,5 @@
 import AppKit
+import PostureCore
 import SwiftUI
 import ApplicationServices
 import UniformTypeIdentifiers
@@ -69,7 +70,9 @@ final class MokukuThread: NSObject, ObservableObject, NSMenuDelegate {
     private var loopTask: Task<Void, Never>?
     private var revealDelayTask: Task<Void, Never>?
     private var foldTask: Task<Void, Never>?
+    private var hiddenBubbleDismissTask: Task<Void, Never>?
     private var fatigueBubbleClearTask: Task<Void, Never>?
+    private var hiddenBubbleGate = HiddenBubbleGate()
     private var modelTestTask: Task<Void, Never>?
     private var pointerTimer: Timer?
     private var workspaceObservers: [NSObjectProtocol] = []
@@ -270,12 +273,15 @@ final class MokukuThread: NSObject, ObservableObject, NSMenuDelegate {
         trusted = titles && AXIsProcessTrusted()
         phase = .folded
 
-        companion?.onHUDInterrupted = { [weak self] in
+        companion?.setHUDInterruptedObserver(id: "thread") { [weak self] in
             // 尊重用户手动拖走小灰猫，不强行抓回
             self?.catYielded = true
         }
-        companion?.contextMenuProvider = { [weak self] in
+        companion?.setContextMenuProvider(id: "thread") { [weak self] in
             self?.buildCompanionContextMenuItems() ?? []
+        }
+        companion?.setVisibilityObserver(id: "thread") { [weak self] hiddenOrTucked in
+            self?.handleCompanionVisibilityChanged(hiddenOrTucked)
         }
 
         presence.setBrainConnected(true)
@@ -337,8 +343,9 @@ final class MokukuThread: NSObject, ObservableObject, NSMenuDelegate {
         phase = .folded
 
         withdrawPastBubble()
-        companion?.onHUDInterrupted = {}
-        companion?.contextMenuProvider = nil
+        companion?.setHUDInterruptedObserver(id: "thread", handler: nil)
+        companion?.setContextMenuProvider(id: "thread", provider: nil)
+        companion?.setVisibilityObserver(id: "thread", handler: nil)
         _ = companion?.followHUD(center: nil, left: left, emphasis: false, scale: 1)
 
         canvas.shutdown()
@@ -903,7 +910,7 @@ final class MokukuThread: NSObject, ObservableObject, NSMenuDelegate {
             return
         }
 
-        guard front.activationPolicy == .regular, let appName = front.localizedName else {
+        guard front.activationPolicy == .regular, front.localizedName != nil else {
             let updated = await engine.observe(nil, pid: nil, bundleID: nil, at: now)
             applyLiveSnapshot(updated, signal: nil, at: now)
             return
@@ -1209,7 +1216,14 @@ final class MokukuThread: NSObject, ObservableObject, NSMenuDelegate {
                 revision: updated.revision
             )
 
-            if phase == .open {
+            if !demo && (companion?.isHiddenOrTucked == true) {
+                // Mokuku 隐藏/边缘收纳时绝不自动弹出大星轨，仅交由偶发气泡闸门轻声提示
+                if phase == .open {
+                    enterFoldedPhase(animated: true, now: now)
+                } else {
+                    syncFoldedPastBubble(now: now)
+                }
+            } else if phase == .open {
                 // 星轨已展开：直接更新圈内三线，小灰猫轻跳庆祝变轨，重置收拢倒计时
                 renderOrbit(animated: false)
                 if wasAlreadyShowingTask && !catYielded {
@@ -1255,15 +1269,30 @@ final class MokukuThread: NSObject, ObservableObject, NSMenuDelegate {
         returning: Bool,
         delayMilliseconds: Int = 1050
     ) {
+        guard demo || (companion?.isHiddenOrTucked != true) else { return }
         revealDelayTask?.cancel()
         revealDelayTask = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(max(200, delayMilliseconds)))
             guard let self, !Task.isCancelled, self.started, !self.demo, !self.idleHidden else { return }
+            guard self.companion?.isHiddenOrTucked != true else { return }
             guard self.snapshot.current?.id == expectedID, self.snapshot.current != nil else { return }
             self.enterOpenPhase(scheduleFold: true, animated: true)
             if hopOnArrive && !self.catYielded {
                 self.companion?.hopHUD(returning: returning)
             }
+        }
+    }
+
+    private func handleCompanionVisibilityChanged(_ hiddenOrTucked: Bool) {
+        guard started, !demo else { return }
+        if hiddenOrTucked {
+            cancelCadenceTasks()
+            if phase == .open {
+                enterFoldedPhase(animated: true, now: ProcessInfo.processInfo.systemUptime)
+            }
+            withdrawPastBubble()
+        } else {
+            syncFoldedPastBubble(now: ProcessInfo.processInfo.systemUptime)
         }
     }
 
@@ -1281,7 +1310,12 @@ final class MokukuThread: NSObject, ObservableObject, NSMenuDelegate {
     // MARK: - 两态切换（大圆弧展开 ↔ 小灰猫原对话框助记）
 
     private func enterOpenPhase(scheduleFold: Bool, animated: Bool) {
+        guard demo || (companion?.isHiddenOrTucked != true) else {
+            enterFoldedPhase(animated: false, now: ProcessInfo.processInfo.systemUptime)
+            return
+        }
         revealDelayTask?.cancel(); revealDelayTask = nil
+        hiddenBubbleDismissTask?.cancel(); hiddenBubbleDismissTask = nil
         phase = .open
         revealPointer = NSEvent.mouseLocation
         canvas.setSoftYield(false)
@@ -1328,6 +1362,35 @@ final class MokukuThread: NSObject, ObservableObject, NSMenuDelegate {
             return
         }
         let waited = pastWaitingSince > 0 ? max(0, now - pastWaitingSince) : 0
+        if !demo && (companion?.isHiddenOrTucked == true) {
+            if companion?.userHidden == true {
+                withdrawPastBubble()
+                return
+            }
+            let allow = hiddenBubbleGate.shouldShow(
+                taskID: past.id,
+                waitedSeconds: waited,
+                protectedInterruption: snapshot.lastInterruptionKind.protectsPriorMainline,
+                at: now
+            )
+            guard allow else { return }
+            let text = Self.pastBubbleMessage(
+                for: past,
+                waitingSeconds: waited,
+                interruptedBy: snapshot.lastInterruptionKind
+            )
+            lastPublishedBubbleText = text
+            let msg = BubbleMessage(id: "past", title: "", message: text, seconds: Int(hiddenBubbleGate.displaySeconds.rounded()), recovering: false)
+            bubbles?.publish(BubbleSnapshot(alerts: [msg], ongoingIDs: [msg.id], enabled: true))
+            hiddenBubbleDismissTask?.cancel()
+            let dismissDelay = hiddenBubbleGate.displaySeconds
+            hiddenBubbleDismissTask = Task { [weak self] in
+                try? await Task.sleep(for: .milliseconds(Int((dismissDelay * 1000).rounded())))
+                guard let self, !Task.isCancelled else { return }
+                self.withdrawPastBubble()
+            }
+            return
+        }
         let text = Self.pastBubbleMessage(
             for: past,
             waitingSeconds: waited,
@@ -1348,7 +1411,8 @@ final class MokukuThread: NSObject, ObservableObject, NSMenuDelegate {
     // MARK: - 渲染管线（圆圈内大字 × 小灰猫跟在标题末尾）
 
     private func renderOrbit(animated: Bool) {
-        guard started, !idleHidden, phase == .open, snapshot.current != nil else {
+        guard started, !idleHidden, phase == .open, snapshot.current != nil,
+              demo || (companion?.isHiddenOrTucked != true) else {
             hideOrbitAndReleaseCat(animated: false)
             return
         }
@@ -1453,6 +1517,7 @@ final class MokukuThread: NSObject, ObservableObject, NSMenuDelegate {
     private func cancelCadenceTasks() {
         revealDelayTask?.cancel(); revealDelayTask = nil
         foldTask?.cancel(); foldTask = nil
+        hiddenBubbleDismissTask?.cancel(); hiddenBubbleDismissTask = nil
     }
 
     // MARK: - 系统事件监听
@@ -1924,5 +1989,14 @@ private struct PresenceResonanceSection: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
+    }
+}
+
+@objc(MokukuThreadPluginModule)
+@MainActor
+final class ThreadPluginModule: MokukuPluginModule {
+    override class var sortOrder: Int { 20 }
+    override class func makeRegistration() -> ExtensionRegistration {
+        MokukuThread.registration
     }
 }

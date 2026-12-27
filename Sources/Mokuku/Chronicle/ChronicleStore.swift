@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import PostureCore
 import SQLite3
 
 private let chronicleSQLiteTransient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
@@ -118,10 +119,14 @@ actor ChronicleStore {
     @discardableResult
     func recordEvent(_ event: ChronicleIncomingEvent) -> Int64? {
         guard !readOnly, let db else { return nil }
-        guard !ContextEventSource.isSensitiveText(event.title),
-              !ContextEventSource.isSensitiveText(event.bodyText) else {
-            return nil
+        if event.domain == "attention" {
+            guard !ContextEventSource.isSensitiveText(event.title),
+                  !ContextEventSource.isSensitiveText(event.bodyText) else {
+                return nil
+            }
         }
+        let redactedTitle = SecretRedactor.redact(event.title).text
+        let redactedBody = SecretRedactor.redact(event.bodyText).text
 
         let ts = event.timestamp.timeIntervalSince1970
         let day = Self.dayKey(for: event.timestamp)
@@ -141,8 +146,8 @@ actor ChronicleStore {
         Self.bindText(stmt, 4, String(event.kind.prefix(48)))
         Self.bindText(stmt, 5, String(event.appBundle.prefix(128)))
         Self.bindText(stmt, 6, String(event.appName.prefix(64)))
-        Self.bindText(stmt, 7, String(event.title.prefix(256)))
-        Self.bindText(stmt, 8, String(event.bodyText.prefix(2048)))
+        Self.bindText(stmt, 7, String(redactedTitle.prefix(256)))
+        Self.bindText(stmt, 8, String(redactedBody.prefix(2048)))
         sqlite3_bind_double(stmt, 9, max(0, event.durationSeconds))
         Self.bindText(stmt, 10, String(event.metadataJSON.prefix(4096)))
 
@@ -743,12 +748,36 @@ actor ChronicleStore {
             appName: "Chrome",
             title: "Enter Password"
         ))
-        guard id1 != nil, id2 != nil, sensitive == nil else { return false }
+        // V2.5.0 L3 input 域写入 + 纵深 API Key 脱敏检查
+        let inputID = await store.recordEvent(ChronicleIncomingEvent(
+            timestamp: now,
+            domain: "input",
+            kind: "utterance",
+            appBundle: "com.apple.Terminal",
+            appName: "Terminal",
+            title: "文本输入",
+            bodyText: "配置 sk-proj-1234567890abcdefghijklmnop 并提交版本",
+            durationSeconds: 3.2
+        ))
+        let ocrID = await store.recordEvent(ChronicleIncomingEvent(
+            timestamp: now,
+            domain: "input",
+            kind: "clipboard_image_ocr",
+            appName: "Preview",
+            title: "截图 OCR",
+            bodyText: "架构评审结论"
+        ))
+        guard id1 != nil, id2 != nil, sensitive == nil, inputID != nil, ocrID != nil else { return false }
 
-        // 3. FTS5 英文 + 中文 LIKE 检索
+        // 3. FTS5 英文 + 中文 LIKE 检索 + 脱敏校验
         let enHits = await store.search(query: "ChronicleStore", days: 7, limit: 10)
         let zhHits = await store.search(query: "引擎", days: 7, limit: 10)
-        guard enHits.count == 1, zhHits.count == 1 else { return false }
+        let ocrHits = await store.search(query: "架构评审", days: 7, limit: 10)
+        let inputTimeline = await store.timeline(domain: "input", limit: 10)
+        guard enHits.count == 1, zhHits.count == 1, ocrHits.count == 1,
+              inputTimeline.contains(where: { $0.bodyText.contains("[REDACTED:API_KEY]") && !$0.bodyText.contains("sk-proj-1234567890") }) else {
+            return false
+        }
 
         // 4. 关键帧原子写入（0o600）与过期清理
         let fakeImg = Data(repeating: 0xAB, count: 128)
@@ -777,15 +806,16 @@ actor ChronicleStore {
         // 5. 只读实例查询与 JSONL/Markdown 导出
         let reader = ChronicleStore(databaseURL: dbURL, blobsDirectoryURL: blobsURL, readOnly: true)
         let st = await reader.stats(days: 7)
-        guard st.totalEvents == 2,
+        guard st.totalEvents == 4,
               st.totalKeyframes == 1,
               st.eventsByDomain["body"] == 1,
-              st.eventsByDomain["attention"] == 1 else {
+              st.eventsByDomain["attention"] == 1,
+              st.eventsByDomain["input"] == 2 else {
             return false
         }
         let jsonl = await reader.export(days: 7, format: .jsonl)
         let md = await reader.export(days: 7, format: .markdown)
-        guard jsonl.components(separatedBy: "\n").count == 2,
+        guard jsonl.components(separatedBy: "\n").count == 4,
               md.contains("# Mokuku Chronicle Export"),
               md.contains("ChronicleStore") else {
             return false

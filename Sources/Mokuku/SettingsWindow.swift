@@ -642,7 +642,7 @@ private struct ExtensionsSettings: View {
                 ForEach(manager.installedEntries) { entry in
                     Toggle(isOn: Binding(get: { manager.installed[entry.id] == true }, set: {
                         manager.setEnabled($0, for: entry.id)
-                    })) { extensionLabel(entry, showBuiltInBadge: entry.builtIn) }
+                    })) { extensionLabel(entry, badge: entry.builtIn ? "内置" : (entry.isExternal ? "本地" : nil)) }
                     .toggleStyle(.switch)
                 }
             }
@@ -657,6 +657,32 @@ private struct ExtensionsSettings: View {
                         } label: {
                             extensionLabel(entry)
                         }
+                    }
+                }
+            }
+
+            Section("本地即插即用插件") {
+                if manager.availableExternalEntries.isEmpty {
+                    Text("将 *.mokukuplugin 放入本地插件目录，无需重编译即可即插即用。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    ForEach(manager.availableExternalEntries) { entry in
+                        LabeledContent {
+                            Button("启用") { manager.installAndEnable(entry.id) }
+                                .buttonStyle(.borderedProminent)
+                                .accessibilityLabel("启用" + entry.title)
+                        } label: {
+                            extensionLabel(entry, badge: "本地")
+                        }
+                    }
+                }
+                HStack {
+                    Button("扫描本地插件") { manager.reloadExternalPlugins() }
+                    Button("打开插件目录") {
+                        let dir = ExternalPluginLoader.defaultDirectory
+                        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                        NSWorkspace.shared.open(dir)
                     }
                 }
             }
@@ -693,14 +719,14 @@ private struct ExtensionsSettings: View {
         }
     }
 
-    private func extensionLabel(_ entry: ExtensionRegistration, showBuiltInBadge: Bool = false) -> some View {
+    private func extensionLabel(_ entry: ExtensionRegistration, badge: String? = nil) -> some View {
         let symbol = entry.symbol.isEmpty ? "puzzlepiece.extension" : entry.symbol
         return Label {
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 6) {
                     Text(entry.title)
-                    if showBuiltInBadge {
-                        Text("内置")
+                    if let badge {
+                        Text(badge)
                             .font(.caption2.weight(.medium))
                             .foregroundStyle(.secondary)
                             .padding(.horizontal, 5)

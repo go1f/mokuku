@@ -30,6 +30,25 @@ enum CompanionHostChecks {
     }
 
     private static func check() async throws {
+        let prevWindowHooks = WindowWorkspaceExtension.disableSystemHooksForTesting
+        let prevClipHooks = ClipboardExtension.disableSystemHooksForTesting
+        let prevClipSensorHooks = ClipboardSensorService.disableSystemHooksForTesting
+        let prevInputSensorHooks = InputSensorService.disableSystemHooksForTesting
+        let prevClipDir = ClipboardExtension.testStorageDirectory
+        let tempClipDir = FileManager.default.temporaryDirectory.appendingPathComponent("mokuku-clip-check-" + UUID().uuidString, isDirectory: true)
+        WindowWorkspaceExtension.disableSystemHooksForTesting = true
+        ClipboardExtension.disableSystemHooksForTesting = true
+        ClipboardSensorService.disableSystemHooksForTesting = true
+        InputSensorService.disableSystemHooksForTesting = true
+        ClipboardExtension.testStorageDirectory = tempClipDir
+        defer {
+            WindowWorkspaceExtension.disableSystemHooksForTesting = prevWindowHooks
+            ClipboardExtension.disableSystemHooksForTesting = prevClipHooks
+            ClipboardSensorService.disableSystemHooksForTesting = prevClipSensorHooks
+            InputSensorService.disableSystemHooksForTesting = prevInputSensorHooks
+            ClipboardExtension.testStorageDirectory = prevClipDir
+            try? FileManager.default.removeItem(at: tempClipDir)
+        }
         let valid = await WindowReader.check()
         try require(valid)
         let eventSourceValid = ContextEventSource.check()
@@ -41,6 +60,10 @@ enum CompanionHostChecks {
         try require(SystemLifecycleService.check(), "SystemLifecycleService.check failed")
         try require(VisionSensorService.check(), "VisionSensorService.check failed")
         try require(WorkspaceSensorService.check(), "WorkspaceSensorService.check failed")
+        try require(ClipboardSensorService.check(), "ClipboardSensorService.check failed")
+        try require(InputSensorService.check(), "InputSensorService.check failed")
+        let extLoaderValid = try await ExternalPluginLoader.check()
+        try require(extLoaderValid, "ExternalPluginLoader.check failed")
         let chronicleValid = await ChronicleStore.check()
         try require(chronicleValid, "ChronicleStore.check failed")
         let memoryValid = await ThreadMemoryStore.check()
@@ -52,10 +75,31 @@ enum CompanionHostChecks {
         let semanticValid = await SemanticWorker.check()
         try require(semanticValid, "SemanticWorker.check failed")
         try require(MotionCoordinator.check(), "MotionCoordinator.check failed")
+        _ = DesktopPetController.visibilityChecks()
+        _ = DesktopPetController.hoverAndDragChecks()
+        _ = DesktopPetController.fullScreenChecks()
+
+        // 验证 ObjC 运行时插件自动发现（零硬编码挂载全部 5 个内置插件）
+        let discovered = PluginRegistry.discoverBuiltInRegistrations()
+        let expectedIDs = ["posture", "thread", "window-workspace", "clipboard-history", "chronicle"]
+        try require(discovered.map(\.id) == expectedIDs, "Expected discovered plugins \(expectedIDs), got \(discovered.map(\.id))")
         try require(PostureExtension.registration.builtIn && PostureExtension.registration.symbol == "figure.seated.side")
         try require(MokukuThread.registration.builtIn && MokukuThread.registration.id == "thread" && MokukuThread.registration.title == "刚才干嘛来着？" && MokukuThread.registration.symbol == "sparkles")
+        try require(WindowWorkspaceExtension.registration.builtIn && WindowWorkspaceExtension.registration.id == "window-workspace" && WindowWorkspaceExtension.registration.title == "窗口与速切")
+        try require(ClipboardExtension.registration.builtIn && ClipboardExtension.registration.id == "clipboard-history" && ClipboardExtension.registration.title == "剪贴板")
         try require(ChronicleExtension.registration.builtIn && ChronicleExtension.registration.id == "chronicle" && ChronicleExtension.registration.symbol == "cylinder.split.1x2")
+
+        let wsSuite = "mokuku.ws.check." + UUID().uuidString
+        let wsDefaults = UserDefaults(suiteName: wsSuite)!
+        defer { wsDefaults.removePersistentDomain(forName: wsSuite) }
+        let wsSettings = WindowWorkspaceSettings(defaults: wsDefaults)
+        try require(wsSettings.appToggles.allSatisfy { $0.hotkey == nil }, "Default app toggle slots must have no pre-bound hotkeys")
+        let clipSettings = ClipboardSettings(defaults: wsDefaults)
+        try require(clipSettings.hotkey == .cmdShiftC && clipSettings.autoPasteOnSelect && clipSettings.skipConcealedEntries)
+
         try await checkHUD()
+        try await checkHiddenCompanionSuppressesOrbit()
+        try await checkNewExtensions(defaults: wsDefaults, storageDir: tempClipDir)
         let suite = "mokuku.check." + UUID().uuidString
         let defaults = UserDefaults(suiteName: suite)!
         defer { defaults.removePersistentDomain(forName: suite) }
@@ -188,27 +232,29 @@ enum CompanionHostChecks {
         }
         let offlineThread = MokukuThread.registration
         let offlineChronicle = ChronicleExtension.registration
+        let offlineWS = WindowWorkspaceExtension.registration
+        let offlineClip = ClipboardExtension.registration
         let offlinePosture = ExtensionRegistration(
             id: posture.id, title: posture.title, detail: posture.detail, symbol: posture.symbol, builtIn: true,
             activate: posture.activate
         )
         let offlineHost = CompanionHost(
-            registrations: [offlinePosture, offlineThread, offlineChronicle],
+            registrations: [offlinePosture, offlineThread, offlineWS, offlineClip, offlineChronicle],
             defaults: offlineDefaults,
             presentsOnScreen: false,
             fetchCatalog: { throw ExtensionCatalog.CatalogError.unavailable }
         )
         await offlineHost.extensions.requestCatalog()?.value
         try require(offlineHost.extensions.catalogStatus == .failed)
-        try require(offlineHost.extensions.availableBuiltInEntries.map(\.id) == ["posture", "thread", "chronicle"])
+        try require(offlineHost.extensions.availableBuiltInEntries.map(\.id) == ["posture", "thread", "window-workspace", "clipboard-history", "chronicle"])
         offlineHost.extensions.installAndEnable("thread")
         try require(offlineHost.extensions.installed["thread"] == true && offlineHost.extensions.active["thread"] != nil)
-        try require(offlineHost.extensions.availableBuiltInEntries.map(\.id) == ["posture", "chronicle"])
         offlineHost.extensions.installAndEnable("chronicle")
         try require(offlineHost.extensions.installed["chronicle"] == true && offlineHost.extensions.active["chronicle"] != nil)
+        try require(offlineHost.extensions.availableBuiltInEntries.map(\.id) == ["posture", "window-workspace", "clipboard-history"])
         offlineHost.chronicleBus.emit(ChronicleIncomingEvent(
-            domain: "attention", kind: "task_entered", appBundle: "com.apple.dt.Xcode",
-            appName: "Xcode", title: "Mokuku V2.4 验证", durationSeconds: 45
+            domain: "input", kind: "utterance", appBundle: "com.apple.dt.Xcode",
+            appName: "Xcode", title: "文本输入", bodyText: "Mokuku V2.5 验证", durationSeconds: 2.5
         ))
         try await Task.sleep(for: .milliseconds(120))
         if let path = ProcessInfo.processInfo.environment["MOKUKU_V2_RENDER_DIR"] {
@@ -218,8 +264,8 @@ enum CompanionHostChecks {
             if let win = offlineHost.settingsWindow {
                 for (page, name, size) in [
                     (CompanionHost.SettingsPage.companion, "mokuku-companion", NSSize(width: 780, height: 640)),
-                    (.extensions, "mokuku-extensions", NSSize(width: 780, height: 640)),
-                    (.configuration("chronicle"), "mokuku-chronicle", NSSize(width: 780, height: 820))
+                    (.extensions, "mokuku-extensions", NSSize(width: 780, height: 760)),
+                    (.configuration("chronicle"), "mokuku-chronicle", NSSize(width: 780, height: 1020))
                 ] {
                     win.setContentSize(size)
                     offlineHost.settingsPage = page
@@ -350,7 +396,7 @@ enum CompanionHostChecks {
         thread.trafficMode = .off
         thread.start()
         try require(presence.brainConnected, "Starting MokukuThread must connect brain to CompanionPresenceHub")
-        try require(pet.contextMenuProvider != nil)
+        try require(!pet.mergedContextMenuItems().isEmpty)
         try require(!thread.statusSubmenu.items.isEmpty)
         try require(thread.phase == .folded && !thread.isOrbitVisible)
 
@@ -523,7 +569,7 @@ enum CompanionHostChecks {
         }
         thread.stop()
         try require(!thread.panel.isVisible)
-        try require(pet.contextMenuProvider == nil)
+        try require(pet.mergedContextMenuItems().isEmpty)
         if let path = ProcessInfo.processInfo.environment["MOKUKU_THREAD_RENDER"] {
             let demoSnap = HUDRehearsal.snapshot(14)
             let preview = HUDOrbitView(
@@ -546,5 +592,101 @@ enum CompanionHostChecks {
             }
             try NativeViewRender.png(pair, size: CGSize(width: (HUDLayout.baseSize.width + 32) * 2 + 16, height: HUDLayout.baseSize.height + 32), to: URL(fileURLWithPath: path + ".pair.png"))
         }
+    }
+
+    private static func checkHiddenCompanionSuppressesOrbit() async throws {
+        @MainActor final class MockStage: CompanionStage {
+            var onReminderChanged: ([String]) -> Void = { _ in }
+            var onHUDInterrupted: () -> Void = {}
+            var contextMenuProvider: (() -> [NSMenuItem])? = nil
+            var visibleReminderMessages: [String] = []
+            var isHiddenOrTucked: Bool = true
+            var userHidden: Bool = false
+            private var visibilityHandler: (@MainActor (Bool) -> Void)?
+            func setVisibilityObserver(id: String, handler: (@MainActor (Bool) -> Void)?) {
+                visibilityHandler = handler
+            }
+            func setContextMenuProvider(id: String, provider: (@MainActor () -> [NSMenuItem])?) {}
+            func setHUDInterruptedObserver(id: String, handler: (@MainActor () -> Void)?) {}
+            func setHUDBubbleSuppressed(_ value: Bool) {}
+            func followHUD(center: CGPoint?, left: Bool, emphasis: Bool, scale: CGFloat) -> Bool { false }
+            func hopHUD(returning: Bool) {}
+            func emitVisibility(_ hidden: Bool) {
+                isHiddenOrTucked = hidden
+                visibilityHandler?(hidden)
+            }
+        }
+
+        let suite = "mokuku.hidden.check." + UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("mokuku-hidden-\(UUID().uuidString)", isDirectory: true)
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: tmpDir)
+        }
+        let stage = MockStage()
+        let thread = MokukuThread(
+            companion: stage,
+            bubbles: nil,
+            defaults: defaults,
+            useKeychain: false,
+            memoryStorageURL: tmpDir.appendingPathComponent("mem.json"),
+            telemetryStorageURL: tmpDir.appendingPathComponent("tel.json"),
+            attentionStorageURL: tmpDir.appendingPathComponent("att.json")
+        )
+        thread.start()
+        defer { thread.stop() }
+        thread.setSnapshotForCheck(HUDRehearsal.snapshot(12))
+        thread.bloomOrbit()
+        try require(thread.phase == .folded && !thread.isOrbitVisible, "Orbit HUD must stay suppressed while companion is hidden or tucked")
+        stage.emitVisibility(false)
+        thread.bloomOrbit()
+        try require(thread.phase == .open, "Orbit HUD should be allowed once companion is visible")
+        stage.emitVisibility(true)
+        try require(thread.phase == .folded && !thread.isOrbitVisible, "Folding companion away must collapse open orbit HUD")
+    }
+
+    private static func checkNewExtensions(defaults: UserDefaults, storageDir: URL) async throws {
+        let catalogData = Data(#"{"schema":1,"extensions":[{"id":"posture","apiVersion":1},{"id":"thread","apiVersion":1},{"id":"window-workspace","apiVersion":1},{"id":"clipboard-history","apiVersion":1},{"id":"chronicle","apiVersion":1}]}"#.utf8)
+        let parsedCatalog = try ExtensionCatalog.decode(catalogData)
+        try require(parsedCatalog.extensions.count == 5)
+
+        let localHost = CompanionHost(
+            registrations: [WindowWorkspaceExtension.registration, ClipboardExtension.registration],
+            defaults: defaults,
+            presentsOnScreen: false,
+            fetchCatalog: { parsedCatalog }
+        )
+        defer { localHost.shutdown() }
+
+        let mgr = localHost.extensions
+        mgr.installAndEnable(WindowWorkspaceExtension.id)
+        mgr.installAndEnable(ClipboardExtension.id)
+        try require(mgr.active[WindowWorkspaceExtension.id]?.configuration != nil)
+        try require(mgr.active[ClipboardExtension.id]?.configuration != nil)
+
+        let wsMenu = mgr.active[WindowWorkspaceExtension.id]?.makeMenu?()
+        try require(wsMenu != nil && wsMenu!.items.contains(where: { $0.title == "打开窗口与标签速切" }))
+        let clipMenu = mgr.active[ClipboardExtension.id]?.makeMenu?()
+        try require(clipMenu != nil && clipMenu!.items.contains(where: { $0.title == "打开剪贴板历史" }))
+
+        let wsInstance = WindowWorkspaceExtension(defaults: defaults, openSettings: {})
+        wsInstance.start()
+        defer { wsInstance.stop() }
+        let wsConfigView = NSHostingView(rootView: WindowWorkspaceSettingsView(ext: wsInstance))
+        wsConfigView.frame = NSRect(x: 0, y: 0, width: 520, height: 600)
+        wsConfigView.layoutSubtreeIfNeeded()
+
+        let clipInstance = ClipboardExtension(defaults: defaults, storageDirectory: storageDir, openSettings: {})
+        clipInstance.start()
+        defer { clipInstance.stop() }
+        let clipConfigView = NSHostingView(rootView: ClipboardSettingsView(ext: clipInstance))
+        clipConfigView.frame = NSRect(x: 0, y: 0, width: 520, height: 420)
+        clipConfigView.layoutSubtreeIfNeeded()
+
+        mgr.setEnabled(false, for: WindowWorkspaceExtension.id)
+        mgr.setEnabled(false, for: ClipboardExtension.id)
+        try require(mgr.active[WindowWorkspaceExtension.id] == nil)
+        try require(mgr.active[ClipboardExtension.id] == nil)
     }
 }

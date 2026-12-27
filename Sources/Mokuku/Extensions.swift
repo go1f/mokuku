@@ -16,10 +16,27 @@ protocol CompanionStage: AnyObject {
     var onHUDInterrupted: () -> Void { get set }
     var contextMenuProvider: (() -> [NSMenuItem])? { get set }
     var visibleReminderMessages: [String] { get }
+    var isHiddenOrTucked: Bool { get }
+    var userHidden: Bool { get }
+    func setVisibilityObserver(id: String, handler: (@MainActor (Bool) -> Void)?)
+    func setContextMenuProvider(id: String, provider: (@MainActor () -> [NSMenuItem])?)
+    func setHUDInterruptedObserver(id: String, handler: (@MainActor () -> Void)?)
     func setHUDBubbleSuppressed(_ value: Bool)
     @discardableResult
     func followHUD(center: CGPoint?, left: Bool, emphasis: Bool, scale: CGFloat) -> Bool
     func hopHUD(returning: Bool)
+}
+
+extension CompanionStage {
+    var isHiddenOrTucked: Bool { false }
+    var userHidden: Bool { false }
+    func setVisibilityObserver(id: String, handler: (@MainActor (Bool) -> Void)?) {}
+    func setContextMenuProvider(id: String, provider: (@MainActor () -> [NSMenuItem])?) {
+        contextMenuProvider = provider
+    }
+    func setHUDInterruptedObserver(id: String, handler: (@MainActor () -> Void)?) {
+        onHUDInterrupted = handler ?? {}
+    }
 }
 
 extension DesktopPetController: CompanionStage {}
@@ -30,17 +47,25 @@ struct ExtensionContext {
     let bubbles: BubbleOutput
     let openSettings: () -> Void
     let restoringAtLaunch: Bool
-    let presence: CompanionPresenceHub
-    let lifecycle: SystemLifecycleService
-    let vision: VisionSensorService
-    let workspace: WorkspaceSensorService
-    let chronicleBus: ChronicleBus
+    let defaults: UserDefaults
+    let services: HostServices
+
+    var presence: CompanionPresenceHub { services.presence }
+    var lifecycle: SystemLifecycleService { services.lifecycle }
+    var vision: VisionSensorService { services.vision }
+    var workspace: WorkspaceSensorService { services.workspace }
+    var clipboard: ClipboardSensorService { services.clipboard }
+    var input: InputSensorService { services.input }
+    var hotkeys: GlobalHotkeyCenter { services.hotkeys }
+    var chronicleBus: ChronicleBus { services.chronicleBus }
 
     init(
         companion: CompanionStage?,
         bubbles: BubbleOutput,
         openSettings: @escaping () -> Void,
         restoringAtLaunch: Bool,
+        defaults: UserDefaults = .standard,
+        services: HostServices? = nil,
         presence: CompanionPresenceHub? = nil,
         lifecycle: SystemLifecycleService? = nil,
         vision: VisionSensorService? = nil,
@@ -51,11 +76,16 @@ struct ExtensionContext {
         self.bubbles = bubbles
         self.openSettings = openSettings
         self.restoringAtLaunch = restoringAtLaunch
-        self.presence = presence ?? CompanionPresenceHub()
-        self.lifecycle = lifecycle ?? SystemLifecycleService(observeSystem: false)
-        self.vision = vision ?? VisionSensorService()
-        self.workspace = workspace ?? WorkspaceSensorService()
-        self.chronicleBus = chronicleBus ?? ChronicleBus()
+        self.defaults = defaults
+        self.services = services ?? HostServices(
+            defaults: defaults,
+            observeSystem: false,
+            presence: presence,
+            lifecycle: lifecycle,
+            vision: vision,
+            workspace: workspace,
+            chronicleBus: chronicleBus
+        )
     }
 }
 
@@ -76,6 +106,8 @@ struct ExtensionRegistration: Identifiable {
     let detail: String
     let symbol: String
     let builtIn: Bool
+    let isExternal: Bool
+    let sourcePath: String?
     let activate: (ExtensionContext) -> ActiveExtension
 
     init(
@@ -84,6 +116,8 @@ struct ExtensionRegistration: Identifiable {
         detail: String,
         symbol: String,
         builtIn: Bool = false,
+        isExternal: Bool = false,
+        sourcePath: String? = nil,
         activate: @escaping (ExtensionContext) -> ActiveExtension
     ) {
         self.id = id
@@ -91,6 +125,8 @@ struct ExtensionRegistration: Identifiable {
         self.detail = detail
         self.symbol = symbol
         self.builtIn = builtIn
+        self.isExternal = isExternal
+        self.sourcePath = sourcePath
         self.activate = activate
     }
 }
@@ -129,14 +165,18 @@ struct ExtensionCatalog: Decodable, Sendable {
 final class ExtensionManager: ObservableObject {
     static let preferenceKey = "extensions.installed"
 
-    private let registrations: [ExtensionRegistration]
+    private var registrations: [ExtensionRegistration]
     private let defaults: UserDefaults
     private let bubbles: BubbleHub
-    let presence: CompanionPresenceHub
-    let lifecycle: SystemLifecycleService
-    let vision: VisionSensorService
-    let workspace: WorkspaceSensorService
-    let chronicleBus: ChronicleBus
+    let services: HostServices
+    var presence: CompanionPresenceHub { services.presence }
+    var lifecycle: SystemLifecycleService { services.lifecycle }
+    var vision: VisionSensorService { services.vision }
+    var workspace: WorkspaceSensorService { services.workspace }
+    var clipboard: ClipboardSensorService { services.clipboard }
+    var input: InputSensorService { services.input }
+    var hotkeys: GlobalHotkeyCenter { services.hotkeys }
+    var chronicleBus: ChronicleBus { services.chronicleBus }
     private var catalogTask: Task<Void, Never>?
     private let fetchCatalog: @Sendable () async throws -> ExtensionCatalog
     weak var companion: CompanionStage?
@@ -150,6 +190,7 @@ final class ExtensionManager: ObservableObject {
     enum CatalogStatus { case idle, loading, loaded, failed }
 
     init(registrations: [ExtensionRegistration], defaults: UserDefaults, bubbles: BubbleHub,
+         services: HostServices? = nil,
          presence: CompanionPresenceHub? = nil,
          lifecycle: SystemLifecycleService? = nil,
          vision: VisionSensorService? = nil,
@@ -159,11 +200,15 @@ final class ExtensionManager: ObservableObject {
         self.registrations = registrations
         self.defaults = defaults
         self.bubbles = bubbles
-        self.presence = presence ?? CompanionPresenceHub(defaults: defaults)
-        self.lifecycle = lifecycle ?? SystemLifecycleService(observeSystem: false)
-        self.vision = vision ?? VisionSensorService()
-        self.workspace = workspace ?? WorkspaceSensorService()
-        self.chronicleBus = chronicleBus ?? ChronicleBus()
+        self.services = services ?? HostServices(
+            defaults: defaults,
+            observeSystem: false,
+            presence: presence,
+            lifecycle: lifecycle,
+            vision: vision,
+            workspace: workspace,
+            chronicleBus: chronicleBus
+        )
         self.fetchCatalog = fetchCatalog
         installed = defaults.dictionary(forKey: Self.preferenceKey) as? [String: Bool] ?? [:]
     }
@@ -172,7 +217,21 @@ final class ExtensionManager: ObservableObject {
     var enabledEntries: [ExtensionRegistration] { installedEntries.filter { active[$0.id] != nil } }
     var builtInEntries: [ExtensionRegistration] { registrations.filter(\.builtIn) }
     var availableBuiltInEntries: [ExtensionRegistration] { builtInEntries.filter { installed[$0.id] == nil } }
-    var remoteCatalogEntries: [ExtensionRegistration] { catalog.filter { !$0.builtIn } }
+    var externalEntries: [ExtensionRegistration] { registrations.filter(\.isExternal) }
+    var availableExternalEntries: [ExtensionRegistration] { externalEntries.filter { installed[$0.id] == nil } }
+    var remoteCatalogEntries: [ExtensionRegistration] { catalog.filter { !$0.builtIn && !$0.isExternal } }
+
+    func reloadExternalPlugins(in overrideDir: URL? = nil) {
+        let discovered = ExternalPluginLoader.discover(in: overrideDir)
+        let builtInAndLoaded = registrations.filter { !$0.isExternal || active[$0.id] != nil }
+        var seen = Set(builtInAndLoaded.map(\.id))
+        var merged = builtInAndLoaded
+        for entry in discovered where seen.insert(entry.id).inserted {
+            merged.append(entry)
+        }
+        objectWillChange.send()
+        registrations = merged
+    }
 
     func restore() {
         for entry in installedEntries where installed[entry.id] == true {
@@ -207,7 +266,7 @@ final class ExtensionManager: ObservableObject {
 
     func install(_ id: String) {
         guard installed[id] == nil,
-              (registrations.contains(where: { $0.id == id && $0.builtIn }) ||
+              (registrations.contains(where: { $0.id == id && ($0.builtIn || $0.isExternal) }) ||
                catalog.contains(where: { $0.id == id })) else { return }
         installed[id] = false
         persist()
@@ -234,8 +293,7 @@ final class ExtensionManager: ObservableObject {
         let output = bubbles.open(entry.id)
         var extensionInstance = entry.activate(ExtensionContext(
             companion: companion, bubbles: output, openSettings: { [weak self] in self?.openSettings(entry.id) },
-            restoringAtLaunch: restoringAtLaunch, presence: presence,
-            lifecycle: lifecycle, vision: vision, workspace: workspace, chronicleBus: chronicleBus))
+            restoringAtLaunch: restoringAtLaunch, defaults: defaults, services: services))
         let stop = extensionInstance.stop
         extensionInstance.stop = { output.close(); stop() }
         active[entry.id] = extensionInstance

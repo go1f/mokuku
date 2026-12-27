@@ -92,7 +92,7 @@ enum ChronicleCLI {
 
         Commands:
           stats [--days N] [--db PATH] [--json]
-          timeline [--date YYYY-MM-DD] [--domain NAME] [--limit N] [--db PATH] [--json]
+          timeline [--date YYYY-MM-DD] [--domain body|attention|input|lifecycle|custom] [--limit N] [--db PATH] [--json]
           query <text> [--days N] [--limit N] [--db PATH] [--json]
           keyframes [--date YYYY-MM-DD] [--limit N] [--db PATH] [--json]
           export [--days N] [--format jsonl|markdown] [--db PATH]
