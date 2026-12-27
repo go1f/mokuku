@@ -138,6 +138,61 @@ final class WindowAXController {
         QuickToastHUDController.shared.show(text: toastLabel, symbol: icon, on: targetScreen)
     }
 
+    static func activateApplicationReliably(bundleID: String) {
+        let myPID = ProcessInfo.processInfo.processIdentifier
+        guard let app = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
+            .first(where: { !$0.isTerminated && $0.processIdentifier != myPID }) else {
+            return
+        }
+        activateApplicationReliably(app, targetWindow: nil)
+    }
+
+    static func activateApplicationReliably(_ app: NSRunningApplication, targetWindow: AXUIElement? = nil) {
+        guard !app.isTerminated else { return }
+        app.unhide()
+
+        let appEl = AXUIElementCreateApplication(app.processIdentifier)
+        AXUIElementSetMessagingTimeout(appEl, 0.2)
+
+        if let targetWindow, isAccessibilityTrusted {
+            AXUIElementSetMessagingTimeout(targetWindow, 0.2)
+            var minVal: CFTypeRef?
+            if AXUIElementCopyAttributeValue(targetWindow, kAXMinimizedAttribute as CFString, &minVal) == .success,
+               (minVal as? Bool) == true {
+                AXUIElementSetAttributeValue(targetWindow, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+            }
+        }
+
+        if NSApp.isActive {
+            NSApp.yieldActivation(to: app)
+        }
+        _ = app.activate(options: [.activateIgnoringOtherApps])
+
+        if isAccessibilityTrusted {
+            AXUIElementSetAttributeValue(appEl, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+            if let targetWindow {
+                AXUIElementSetAttributeValue(targetWindow, kAXMainAttribute as CFString, kCFBooleanTrue)
+                AXUIElementSetAttributeValue(targetWindow, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+                AXUIElementPerformAction(targetWindow, kAXRaiseAction as CFString)
+            }
+        }
+
+        // 35ms 后补发一次确认：解决多窗口应用（Chrome/VSCode/Finder）或后台 CGEventTap 触发时被旧窗盖住的问题
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.035) {
+            guard !app.isTerminated else { return }
+            if !app.isActive {
+                _ = app.activate(options: [.activateIgnoringOtherApps])
+            }
+            if isAccessibilityTrusted {
+                AXUIElementSetAttributeValue(appEl, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+                if let targetWindow {
+                    AXUIElementSetAttributeValue(targetWindow, kAXMainAttribute as CFString, kCFBooleanTrue)
+                    AXUIElementPerformAction(targetWindow, kAXRaiseAction as CFString)
+                }
+            }
+        }
+    }
+
     // MARK: - 高频 App 一键 Toggle
 
     func toggleApp(bundleID: String, displayName: String) {
@@ -150,11 +205,14 @@ final class WindowAXController {
                 running.hide()
                 return
             }
-            running.unhide()
+            var targetWindow: AXUIElement?
             if Self.isAccessibilityTrusted {
                 unminimizeFirstWindowIfNeeded(pid: running.processIdentifier)
+                let appEl = AXUIElementCreateApplication(running.processIdentifier)
+                AXUIElementSetMessagingTimeout(appEl, 0.15)
+                targetWindow = focusedWindow(of: appEl)
             }
-            running.activate()
+            Self.activateApplicationReliably(running, targetWindow: targetWindow)
             return
         }
 
@@ -169,38 +227,94 @@ final class WindowAXController {
 
     // MARK: - 窗口枚举与聚焦
 
+    private static func windowItemID(pid: Int32, window: AXUIElement, appName: String) -> String {
+        if let wid = axWindowNumber(for: window) {
+            return "win:\(pid):\(wid)"
+        }
+        var rawRef: CFTypeRef?
+        let rawTitle = (AXUIElementCopyAttributeValue(window, kAXTitleAttribute as CFString, &rawRef) == .success ? rawRef as? String : nil)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let title = rawTitle.isEmpty ? appName : rawTitle
+        return "win:\(pid):\(title)"
+    }
+
     func currentFocusedWindowKey() -> String? {
-        guard Self.isAccessibilityTrusted,
-              let front = NSWorkspace.shared.frontmostApplication,
+        guard let front = NSWorkspace.shared.frontmostApplication,
               front.processIdentifier != ProcessInfo.processInfo.processIdentifier else {
             return nil
         }
-        let appElement = AXUIElementCreateApplication(front.processIdentifier)
-        AXUIElementSetMessagingTimeout(appElement, 0.12)
-        guard let window = focusedWindow(of: appElement) else { return nil }
-        if let wid = axWindowNumber(for: window) {
-            return "win:\(front.processIdentifier):\(wid)"
+        let pid = front.processIdentifier
+        let appName = front.localizedName ?? "应用"
+
+        if Self.isAccessibilityTrusted {
+            let appElement = AXUIElementCreateApplication(pid)
+            AXUIElementSetMessagingTimeout(appElement, 0.12)
+            if let window = focusedWindow(of: appElement) {
+                return Self.windowItemID(pid: pid, window: window, appName: appName)
+            }
+            var rawWindows: CFTypeRef?
+            if AXUIElementCopyAttributeValue(appElement, kAXWindowsAttribute as CFString, &rawWindows) == .success,
+               let windows = rawWindows as? [AXUIElement] {
+                if let standard = windows.first(where: { win in
+                    let subrole = axStringAttribute(kAXSubroleAttribute, on: win) ?? ""
+                    return subrole.isEmpty || subrole == (kAXStandardWindowSubrole as String)
+                }) {
+                    return Self.windowItemID(pid: pid, window: standard, appName: appName)
+                }
+            }
         }
-        let title = axTitle(of: window) ?? ""
-        return "win:\(front.processIdentifier):\(title)"
+
+        // 兜底：从当前屏幕可见 Z-order 窗口列表中取前台应用最顶层窗口
+        let onScreen = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+        for info in onScreen {
+            guard (info[kCGWindowLayer as String] as? NSNumber)?.intValue == 0,
+                  let ownerPID = (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
+                  ownerPID == pid,
+                  let wid = (info[kCGWindowNumber as String] as? NSNumber)?.uint32Value,
+                  let dict = info[kCGWindowBounds as String] as? [String: Any],
+                  let rect = CGRect(dictionaryRepresentation: dict as CFDictionary),
+                  rect.width >= 60, rect.height >= 40 else { continue }
+            return "win:\(pid):\(wid)"
+        }
+        return nil
     }
 
     func enumerateWindows() -> [SwitcherItem] {
         let myPID = ProcessInfo.processInfo.processIdentifier
         let displays = Self.currentDisplays()
 
-        // 利用 CGWindowList 获取当前 Z-order 与几何位置（包含所有空间）。
-        let cgList = CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+        // 优先用 .optionOnScreenOnly 为当前屏幕可见窗口赋予真实 Z-order（0 ..< N）
+        let onScreenList = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
         var zOrderByWindowID: [UInt32: Int] = [:]
         var boundsByWindowID: [UInt32: ScreenRect] = [:]
+        var nextOnScreenOrder = 0
+        for info in onScreenList {
+            guard (info[kCGWindowLayer as String] as? NSNumber)?.intValue == 0,
+                  let wid = (info[kCGWindowNumber as String] as? NSNumber)?.uint32Value,
+                  let dict = info[kCGWindowBounds as String] as? [String: Any],
+                  let rect = CGRect(dictionaryRepresentation: dict as CFDictionary),
+                  rect.width >= 60, rect.height >= 40 else { continue }
+            if zOrderByWindowID[wid] == nil {
+                zOrderByWindowID[wid] = nextOnScreenOrder
+                nextOnScreenOrder += 1
+            }
+            boundsByWindowID[wid] = ScreenRect(x: rect.minX, y: rect.minY, width: rect.width, height: rect.height)
+        }
+
+        // 再用 .optionAll 补充最小化 / 其它 Space 窗口的 bounds 与排后 Z-order（10_000 起）
+        let cgList = CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
         for (idx, info) in cgList.enumerated() {
             guard (info[kCGWindowLayer as String] as? NSNumber)?.intValue == 0,
                   let wid = (info[kCGWindowNumber as String] as? NSNumber)?.uint32Value,
                   let dict = info[kCGWindowBounds as String] as? [String: Any],
                   let rect = CGRect(dictionaryRepresentation: dict as CFDictionary),
                   rect.width >= 60, rect.height >= 40 else { continue }
-            zOrderByWindowID[wid] = idx
-            boundsByWindowID[wid] = ScreenRect(x: rect.minX, y: rect.minY, width: rect.width, height: rect.height)
+            if zOrderByWindowID[wid] == nil {
+                zOrderByWindowID[wid] = 10_000 + idx
+            }
+            if boundsByWindowID[wid] == nil {
+                boundsByWindowID[wid] = ScreenRect(x: rect.minX, y: rect.minY, width: rect.width, height: rect.height)
+            }
         }
 
         // 无辅助功能权限时降级为 CGWindowList 可见窗口。
@@ -236,7 +350,7 @@ final class WindowAXController {
                         isMinimized: false
                     )
                 )
-                fallback.append((item, idx))
+                fallback.append((item, zOrderByWindowID[wid] ?? (10_000 + idx)))
             }
             return fallback.sorted { $0.order < $1.order }.map(\.item)
         }
@@ -246,7 +360,7 @@ final class WindowAXController {
         }
 
         var collected: [(item: SwitcherItem, order: Int)] = []
-        var fallbackOrder = 10_000
+        var fallbackOrder = 20_000
 
         for app in regularApps {
             let pid = app.processIdentifier
@@ -273,7 +387,7 @@ final class WindowAXController {
                 let rawTitle = (axTitle(of: win) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                 let title = rawTitle.isEmpty ? appName : rawTitle
                 let wid = axWindowNumber(for: win) ?? 0
-                let itemID = wid != 0 ? "win:\(pid):\(wid)" : "win:\(pid):\(title)"
+                let itemID = Self.windowItemID(pid: pid, window: win, appName: appName)
                 let rect = (wid != 0 ? boundsByWindowID[wid] : nil) ?? frame
                 let displayName = rect.flatMap { WindowTilingMath.displayContaining($0, in: displays)?.name } ?? ""
                 let order = wid != 0 ? (zOrderByWindowID[wid] ?? fallbackOrder) : fallbackOrder
@@ -313,32 +427,25 @@ final class WindowAXController {
 
     func focusWindow(pid: Int32, windowNumber: UInt32, title: String) {
         guard let app = NSRunningApplication(processIdentifier: pid), !app.isTerminated else { return }
-        app.unhide()
 
+        var targetWindow: AXUIElement?
         if Self.isAccessibilityTrusted {
             let appEl = AXUIElementCreateApplication(pid)
             AXUIElementSetMessagingTimeout(appEl, 0.2)
             var rawWindows: CFTypeRef?
             if AXUIElementCopyAttributeValue(appEl, kAXWindowsAttribute as CFString, &rawWindows) == .success,
                let windows = rawWindows as? [AXUIElement] {
-                let target = windows.first { win in
+                targetWindow = windows.first { win in
                     if windowNumber != 0, axWindowNumber(for: win) == windowNumber { return true }
                     return false
                 } ?? windows.first { win in
                     let t = (axTitle(of: win) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                     return !title.isEmpty && t == title
                 }
-                if let target {
-                    if axBoolAttribute(kAXMinimizedAttribute, on: target) == true {
-                        AXUIElementSetAttributeValue(target, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
-                    }
-                    AXUIElementPerformAction(target, kAXRaiseAction as CFString)
-                    AXUIElementSetAttributeValue(target, kAXMainAttribute as CFString, kCFBooleanTrue)
-                }
             }
         }
 
-        app.activate()
+        Self.activateApplicationReliably(app, targetWindow: targetWindow)
     }
 
     // MARK: - 私有 AX 辅助

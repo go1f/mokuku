@@ -41,20 +41,46 @@ struct HotkeyRecorderView: View {
                     startRecording()
                 }
             } label: {
-                Text(labelText)
-                    .font(.system(size: 12, weight: .medium, design: .monospaced))
-                    .foregroundStyle(state.isRecording ? Color.accentColor : (spec == nil ? .secondary : .primary))
-                    .frame(minWidth: 96)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 4)
-                    .background(
-                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .fill(state.isRecording ? Color.accentColor.opacity(0.12) : Color(nsColor: .controlBackgroundColor))
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .strokeBorder(state.isRecording ? Color.accentColor : Color.primary.opacity(0.16), lineWidth: state.isRecording ? 1.25 : 0.75)
-                    )
+                Group {
+                    if state.isRecording {
+                        Text("按下快捷键…")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(Color.accentColor)
+                    } else if let spec {
+                        HStack(spacing: 4) {
+                            ForEach(Array(spec.displayTokens.enumerated()), id: \.offset) { _, token in
+                                Text(token)
+                                    .font(.system(size: 11.5, weight: .medium, design: .rounded))
+                                    .foregroundStyle(.primary)
+                                    .frame(minWidth: token.count > 1 ? 28 : 20, minHeight: 20)
+                                    .padding(.horizontal, token.count > 1 ? 5 : 3)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 4.5, style: .continuous)
+                                            .fill(Color.primary.opacity(0.07))
+                                    )
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 4.5, style: .continuous)
+                                            .strokeBorder(Color.primary.opacity(0.14), lineWidth: 0.6)
+                                    )
+                            }
+                        }
+                    } else {
+                        Text(placeholder)
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .frame(minWidth: 108)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .fill(state.isRecording ? Color.accentColor.opacity(0.12) : Color(nsColor: .controlBackgroundColor))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .strokeBorder(state.isRecording ? Color.accentColor : Color.primary.opacity(0.14), lineWidth: state.isRecording ? 1.25 : 0.75)
+                )
             }
             .buttonStyle(.plain)
             .help(state.isRecording ? "按下组合键完成录制；Esc 取消" : "点击录制快捷键")

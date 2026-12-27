@@ -14,14 +14,16 @@ final class ClipboardPanelController: ObservableObject {
 
     let monitor: ClipboardMonitor
     private let settings: ClipboardSettings
+    private weak var usageTracker: UsageTracker?
     private var panel: FocusableFloatingPanel?
     private var keyMonitor: Any?
     private var previousApp: NSRunningApplication?
     private var isOpen = false
 
-    init(monitor: ClipboardMonitor, settings: ClipboardSettings) {
+    init(monitor: ClipboardMonitor, settings: ClipboardSettings, usage: UsageTracker? = nil) {
         self.monitor = monitor
         self.settings = settings
+        self.usageTracker = usage
     }
 
     func toggle() {
@@ -88,6 +90,7 @@ final class ClipboardPanelController: ObservableObject {
         let entry = filteredEntries[targetIndex]
         let targetApp = previousApp
         let autoPaste = forceCopyOnly ? false : settings.autoPasteOnSelect
+        usageTracker?.track(autoPaste ? "clipboard.paste" : "clipboard.copy_only", surface: "clipboard_panel")
         hide()
         monitor.paste(entry: entry, targetApp: targetApp, autoPaste: autoPaste)
     }
@@ -95,6 +98,7 @@ final class ClipboardPanelController: ObservableObject {
     func togglePinSelected() {
         guard selectedIndex >= 0, selectedIndex < filteredEntries.count else { return }
         let targetID = filteredEntries[selectedIndex].id
+        usageTracker?.track("clipboard.pin", surface: "clipboard_panel")
         monitor.togglePin(id: targetID)
         refreshFiltered(resetSelection: false)
         if let newIdx = filteredEntries.firstIndex(where: { $0.id == targetID }) {
@@ -105,6 +109,7 @@ final class ClipboardPanelController: ObservableObject {
     func deleteSelected() {
         guard selectedIndex >= 0, selectedIndex < filteredEntries.count else { return }
         let targetID = filteredEntries[selectedIndex].id
+        usageTracker?.track("clipboard.delete", surface: "clipboard_panel")
         monitor.delete(id: targetID)
         refreshFiltered(resetSelection: false)
     }
@@ -439,9 +444,15 @@ private struct ClipboardListRow: View {
             }
             Spacer(minLength: 4)
             if index < 9 {
-                Text("⌘\(index + 1)")
-                    .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                Text("⌘ \(index + 1)")
+                    .font(.system(size: 10, weight: .medium, design: .rounded))
                     .foregroundStyle(.secondary)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1.5)
+                    .background(
+                        RoundedRectangle(cornerRadius: 4, style: .continuous)
+                            .fill(Color.primary.opacity(0.06))
+                    )
             }
         }
         .padding(.horizontal, 8)

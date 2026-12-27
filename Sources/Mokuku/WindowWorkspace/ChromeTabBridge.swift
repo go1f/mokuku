@@ -13,9 +13,9 @@ enum BrowserAutomationStatus: Equatable, Sendable {
 
     var shortLabel: String {
         switch self {
-        case .idle: return "未检查"
-        case .authorized: return "已授权"
-        case .denied: return "未授权"
+        case .idle: return "未授权"
+        case .authorized: return "已就绪"
+        case .denied: return "已拒绝"
         case .notRunning: return "未运行"
         case .notInstalled: return "未安装"
         }
@@ -111,7 +111,7 @@ final class BrowserTabBridge: @unchecked Sendable {
         lock.unlock()
     }
 
-    /// 主动发起 macOS 自动化权限弹窗；若此前已拒绝或需人工开启，自动跳转到「系统设置 → 自动化」。
+    /// 主动发起 macOS 自动化权限弹窗；未运行时弹出清晰确认框引导启动，仅此前明确拒绝（-1743）才提供系统设置入口。
     func requestAuthorizationAndRefresh(
         for browser: SupportedBrowser,
         completion: @escaping @Sendable ([BrowserTabRecord], String?, BrowserAutomationStatus) -> Void
@@ -120,21 +120,37 @@ final class BrowserTabBridge: @unchecked Sendable {
             completion([], nil, .idle)
             return
         }
-        guard Self.isInstalled(browser) else {
+        guard let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: browser.bundleID) else {
             setStatus(.notInstalled, for: browser, clearTabs: true)
             completion([], nil, .notInstalled)
             return
         }
         guard Self.isRunning(browser) else {
             setStatus(.notRunning, for: browser, clearTabs: true)
-            DispatchQueue.main.async {
-                Self.openAutomationSettings()
-                QuickToastHUDController.shared.show(
-                    text: "请先打开 \(browser.displayName)，或在「自动化」中允许 Mokuku",
-                    symbol: "gearshape"
-                )
+            DispatchQueue.main.async { [weak self] in
+                guard let self else {
+                    completion([], nil, .notRunning)
+                    return
+                }
+                let alert = NSAlert()
+                alert.messageText = "请先打开 \(browser.displayName)"
+                alert.informativeText = "目标浏览器运行后，系统才能弹出授权确认框。"
+                alert.addButton(withTitle: "打开并授权")
+                alert.addButton(withTitle: "取消")
+                NSApp.activate(ignoringOtherApps: true)
+                let response = alert.runModal()
+                guard response == .alertFirstButtonReturn else {
+                    completion([], nil, .notRunning)
+                    return
+                }
+                let config = NSWorkspace.OpenConfiguration()
+                config.activates = false
+                NSWorkspace.shared.openApplication(at: appURL, configuration: config) { [weak self] _, _ in
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                        self?.requestAuthorizationAndRefresh(for: browser, completion: completion)
+                    }
+                }
             }
-            completion([], nil, .notRunning)
             return
         }
 
@@ -156,14 +172,18 @@ final class BrowserTabBridge: @unchecked Sendable {
                 return
             }
 
-            if aeStatus == OSStatus(errAEEventNotPermitted) || aeStatus == OSStatus(errAEEventWouldRequireUserConsent) {
+            if aeStatus == OSStatus(errAEEventNotPermitted) {
                 self.setStatus(.denied, for: browser, clearTabs: true)
                 DispatchQueue.main.async {
-                    Self.openAutomationSettings()
-                    QuickToastHUDController.shared.show(
-                        text: "请在「系统设置 → 自动化」允许 Mokuku 控制 \(browser.displayName)",
-                        symbol: "lock.open"
-                    )
+                    let alert = NSAlert()
+                    alert.messageText = "此前已拒绝控制 \(browser.displayName)"
+                    alert.informativeText = "在「系统设置 → 隐私与安全性 → 自动化 → Mokuku」中打开 \(browser.displayName) 开关即可。"
+                    alert.addButton(withTitle: "打开系统设置")
+                    alert.addButton(withTitle: "取消")
+                    NSApp.activate(ignoringOtherApps: true)
+                    if alert.runModal() == .alertFirstButtonReturn {
+                        Self.openAutomationSettings()
+                    }
                 }
                 completion([], nil, .denied)
                 return
@@ -171,10 +191,35 @@ final class BrowserTabBridge: @unchecked Sendable {
 
             if aeStatus == OSStatus(procNotFound) {
                 self.setStatus(.notRunning, for: browser, clearTabs: true)
-                DispatchQueue.main.async {
-                    Self.openAutomationSettings()
+                DispatchQueue.main.async { [weak self] in
+                    guard let self else {
+                        completion([], nil, .notRunning)
+                        return
+                    }
+                    let alert = NSAlert()
+                    alert.messageText = "请先打开 \(browser.displayName)"
+                    alert.informativeText = "目标浏览器运行后，系统才能弹出授权确认框。"
+                    alert.addButton(withTitle: "打开并授权")
+                    alert.addButton(withTitle: "取消")
+                    NSApp.activate(ignoringOtherApps: true)
+                    guard alert.runModal() == .alertFirstButtonReturn else {
+                        completion([], nil, .notRunning)
+                        return
+                    }
+                    let config = NSWorkspace.OpenConfiguration()
+                    config.activates = false
+                    NSWorkspace.shared.openApplication(at: appURL, configuration: config) { [weak self] _, _ in
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                            self?.requestAuthorizationAndRefresh(for: browser, completion: completion)
+                        }
+                    }
                 }
-                completion([], nil, .notRunning)
+                return
+            }
+
+            if aeStatus == OSStatus(errAEEventWouldRequireUserConsent) {
+                self.setStatus(.idle, for: browser, clearTabs: true)
+                completion([], nil, .idle)
                 return
             }
 
@@ -226,6 +271,32 @@ final class BrowserTabBridge: @unchecked Sendable {
 
         queue.async { [weak self] in
             guard let self else { return }
+            // 后台静默预检：未授权时绝不突兀弹出系统确认框
+            let targetDesc = NSAppleEventDescriptor(bundleIdentifier: browser.bundleID)
+            if let aePointer = targetDesc.aeDesc {
+                let preflight = AEDeterminePermissionToAutomateTarget(
+                    aePointer,
+                    AEEventClass(typeWildCard),
+                    AEEventID(typeWildCard),
+                    false
+                )
+                if preflight == OSStatus(errAEEventWouldRequireUserConsent) {
+                    self.setStatus(.idle, for: browser, clearTabs: true)
+                    completion([], nil, .idle)
+                    return
+                }
+                if preflight == OSStatus(errAEEventNotPermitted) {
+                    self.setStatus(.denied, for: browser, clearTabs: true)
+                    completion([], nil, .denied)
+                    return
+                }
+                if preflight == OSStatus(procNotFound) {
+                    self.setStatus(.notRunning, for: browser, clearTabs: true)
+                    completion([], nil, .notRunning)
+                    return
+                }
+            }
+
             let scriptSource = Self.readTabsScript(for: browser)
             var errorDict: NSDictionary?
             let result = NSAppleScript(source: scriptSource)?.executeAndReturnError(&errorDict)
@@ -263,6 +334,9 @@ final class BrowserTabBridge: @unchecked Sendable {
             let scriptSource = Self.activateTabScript(for: browser, windowID: windowID, tabIndex: tabIndex)
             var errorDict: NSDictionary?
             NSAppleScript(source: scriptSource)?.executeAndReturnError(&errorDict)
+            Task { @MainActor in
+                WindowAXController.activateApplicationReliably(bundleID: browser.bundleID)
+            }
         }
     }
 

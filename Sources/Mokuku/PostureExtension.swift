@@ -10,7 +10,7 @@ enum PostureExtension {
     static var registration: ExtensionRegistration {
         ExtensionRegistration(
             id: id, title: title,
-            detail: "用本机摄像头观察坐姿，通过桌面伙伴提醒。",
+            detail: "用摄像头悄悄看住坐姿，歪了轻轻提醒。",
             symbol: "figure.seated.side",
             builtIn: true
         ) { context in
@@ -28,10 +28,14 @@ enum PostureExtension {
                AVCaptureDevice.authorizationStatus(for: .video) == .authorized {
                 model.start()
             }
+            let usage = context.usage
             return ActiveExtension(
                 configuration: { AnyView(PostureSettingsForm(model: model, desktop: desktop)) },
                 makeMenu: { desktop.pluginMenu },
-                openWindow: { desktop.openMain() },
+                openWindow: {
+                    usage.track("posture.open_monitor", surface: "companion")
+                    desktop.openMain()
+                },
                 allowsCompanionShortcut: { model.settings.companionDoubleClickOpensPreview },
                 stop: {
                     desktop.shutdown()

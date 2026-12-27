@@ -20,8 +20,8 @@ struct ClipboardSettingsView: View {
 
     var body: some View {
         SettingsForm {
-            Section("快捷呼出与粘贴") {
-                LabeledContent("呼出剪贴板历史") {
+            Section {
+                LabeledContent("呼出快捷键") {
                     HStack(spacing: 8) {
                         HotkeyRecorderView(
                             spec: $settings.hotkey,
@@ -35,31 +35,34 @@ struct ClipboardSettingsView: View {
                         .font(.caption)
                     }
                 }
-                Toggle("回车自动粘贴到原应用", isOn: $settings.autoPasteOnSelect)
+                Toggle("选中后直接粘贴", isOn: $settings.autoPasteOnSelect)
                     .toggleStyle(.switch)
-                Toggle("自动跳过密码管理器隐藏条目（ConcealedType）", isOn: $settings.skipConcealedEntries)
+                Toggle("忽略密码管理器内容", isOn: $settings.skipConcealedEntries)
                     .toggleStyle(.switch)
-                Text("支持纯文本、图片与文件引用；按 ⌥↵ 可仅写入剪贴板而不自动触发粘贴。")
+            } header: {
+                Text("呼出与粘贴")
+            } footer: {
+                Text("按 ⌥ ↵ 仅复制到剪贴板，不自动粘贴。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
 
-            Section("存储与清理") {
-                Picker("历史条数上限", selection: $settings.maxItems) {
+            Section("保留与清理") {
+                Picker("保留上限", selection: $settings.maxItems) {
                     Text("50 条").tag(50)
                     Text("100 条").tag(100)
                     Text("200 条").tag(200)
                     Text("500 条").tag(500)
                 }
-                LabeledContent("当前记录") {
+                LabeledContent("已存记录") {
                     Text("\(monitor.entries.count) 条 · \(ByteCountFormatter.string(fromByteCount: monitor.diskUsageBytes, countStyle: .file))")
                         .foregroundStyle(.secondary)
                 }
                 HStack {
-                    Button("清空非置顶历史") {
+                    Button("清空未置顶") {
                         monitor.clear(keepPinned: true)
                     }
-                    Button("清空全部历史", role: .destructive) {
+                    Button("清空全部", role: .destructive) {
                         ui.confirmClearAll = true
                     }
                 }

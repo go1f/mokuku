@@ -25,11 +25,16 @@ public struct HotkeyModifiers: OptionSet, Codable, Hashable, Sendable {
 
     /// 按 macOS 习惯顺序拼装的修饰键符号：`⌃⌥⇧⌘`。
     public var displaySymbols: String {
-        var out = ""
-        if contains(.control) { out += "⌃" }
-        if contains(.option)  { out += "⌥" }
-        if contains(.shift)   { out += "⇧" }
-        if contains(.command) { out += "⌘" }
+        displayTokens.joined()
+    }
+
+    /// 独立的按键芯片序列，例如 `["⌃", "⌥", "⌘"]`。
+    public var displayTokens: [String] {
+        var out: [String] = []
+        if contains(.control) { out.append("⌃") }
+        if contains(.option)  { out.append("⌥") }
+        if contains(.shift)   { out.append("⇧") }
+        if contains(.command) { out.append("⌘") }
         return out
     }
 }
@@ -52,6 +57,16 @@ public struct HotkeySpec: Codable, Equatable, Hashable, Sendable {
     /// 可读的按键标签，例如 `⌃⌘←` 或 `⇧⌘C`。
     public var displayString: String {
         modifiers.displaySymbols + Self.keyLabel(for: keyCode)
+    }
+
+    /// 独立按键芯片数组，用于留白充足的按键帽渲染。
+    public var displayTokens: [String] {
+        modifiers.displayTokens + [Self.keyLabel(for: keyCode)]
+    }
+
+    /// 带呼吸感间距的字符串，例如 `⌃ ⌥ ⌘ →`。
+    public var spacedDisplayString: String {
+        displayTokens.joined(separator: " ")
     }
 
     public static func keyLabel(for keyCode: UInt32) -> String {

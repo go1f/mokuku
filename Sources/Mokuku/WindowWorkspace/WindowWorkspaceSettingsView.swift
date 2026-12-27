@@ -23,9 +23,9 @@ struct WindowWorkspaceSettingsView: View {
 
     var body: some View {
         SettingsForm {
+            switcherSection
             permissionSection
             tilingSection
-            switcherSection
             appToggleSection
         }
         .onAppear {
@@ -38,13 +38,43 @@ struct WindowWorkspaceSettingsView: View {
         }
     }
 
+    private var switcherSection: some View {
+        Section {
+            Toggle("启用窗口速切", isOn: $settings.switcherEnabled)
+                .toggleStyle(.switch)
+
+            Picker("触发键", selection: $settings.triggerMode) {
+                ForEach(SwitcherTriggerMode.allCases, id: \.self) { mode in
+                    Text(mode.displayTitle).tag(mode)
+                }
+            }
+            .disabled(!settings.switcherEnabled)
+
+            Toggle("融合 Chrome 标签页", isOn: $settings.includeChromeTabs)
+                .toggleStyle(.switch)
+                .disabled(!settings.switcherEnabled)
+            Toggle("融合 Edge 标签页", isOn: $settings.includeEdgeTabs)
+                .toggleStyle(.switch)
+                .disabled(!settings.switcherEnabled)
+            Toggle("融合 Safari 标签页", isOn: $settings.includeSafariTabs)
+                .toggleStyle(.switch)
+                .disabled(!settings.switcherEnabled)
+        } header: {
+            Text("切窗")
+        } footer: {
+            Text("轻按立即切回上一个窗口；按住或连按展开列表，直接打字搜索。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+    }
+
     private var permissionSection: some View {
-        Section("权限状态") {
-            LabeledContent("辅助功能（窗口调节与 ⌘/⌥Tab 拦截）") {
+        Section("权限") {
+            LabeledContent("辅助功能") {
                 HStack(spacing: 8) {
-                    statusBadge(ok: ui.isTrusted, text: ui.isTrusted ? "已授权" : "未授权")
+                    statusBadge(ok: ui.isTrusted, text: ui.isTrusted ? "已就绪" : "未授权")
                     if !ui.isTrusted {
-                        Button("前往授权") {
+                        Button("去授权") {
                             WindowAXController.requestAccessibilityPrompt()
                             WindowAXController.openAccessibilitySettings()
                         }
@@ -58,11 +88,13 @@ struct WindowWorkspaceSettingsView: View {
 
             ForEach(SupportedBrowser.allCases, id: \.self) { browser in
                 let status = switcher.browserStatuses[browser] ?? (BrowserTabBridge.isInstalled(browser) ? .idle : .notInstalled)
-                LabeledContent("\(browser.displayName) 标签页融合") {
+                LabeledContent(browser.displayName) {
                     HStack(spacing: 8) {
                         statusBadge(ok: status == .authorized, text: status.shortLabel)
-                        Button(status == .authorized ? "刷新" : "授权 / 设置") {
-                            ext.switcher.authorizeBrowser(browser)
+                        if status != .notInstalled {
+                            Button(status == .authorized ? "刷新" : "去授权") {
+                                ext.switcher.authorizeBrowser(browser)
+                            }
                         }
                     }
                 }
@@ -72,17 +104,17 @@ struct WindowWorkspaceSettingsView: View {
 
     private var tilingSection: some View {
         Section {
-            hotkeyRow("左半屏（1/2 → 2/3 → 1/3 循环）", id: "tile.leftCycle", binding: $settings.leftCycleHotkey)
-            hotkeyRow("右半屏（1/2 → 2/3 → 1/3 循环）", id: "tile.rightCycle", binding: $settings.rightCycleHotkey)
+            hotkeyRow("左半屏", id: "tile.leftCycle", binding: $settings.leftCycleHotkey)
+            hotkeyRow("右半屏", id: "tile.rightCycle", binding: $settings.rightCycleHotkey)
             hotkeyRow("最大化", id: "tile.maximize", binding: $settings.maximizeHotkey)
-            hotkeyRow("合理大小（居中）", id: "tile.reasonableSize", binding: $settings.reasonableSizeHotkey)
-            hotkeyRow("保持尺寸居中", id: "tile.center", binding: $settings.centerHotkey)
-            hotkeyRow("撤销上次布局", id: "tile.undo", binding: $settings.undoHotkey)
-            hotkeyRow("移至下一块屏幕", id: "tile.nextDisplay", binding: $settings.nextDisplayHotkey)
-            hotkeyRow("移至上一块屏幕", id: "tile.previousDisplay", binding: $settings.previousDisplayHotkey)
+            hotkeyRow("适中大小", id: "tile.reasonableSize", binding: $settings.reasonableSizeHotkey)
+            hotkeyRow("居中", id: "tile.center", binding: $settings.centerHotkey)
+            hotkeyRow("撤销布局", id: "tile.undo", binding: $settings.undoHotkey)
+            hotkeyRow("移至下一屏", id: "tile.nextDisplay", binding: $settings.nextDisplayHotkey)
+            hotkeyRow("移至上一屏", id: "tile.previousDisplay", binding: $settings.previousDisplayHotkey)
         } header: {
             HStack {
-                Text("窗口缩放与跨屏")
+                Text("分屏快捷键")
                 Spacer()
                 Button("恢复默认") {
                     settings.resetTilingHotkeys()
@@ -92,38 +124,10 @@ struct WindowWorkspaceSettingsView: View {
         }
     }
 
-    private var switcherSection: some View {
-        Section("窗口与标签页速切（⌘ / ⌥ Tab）") {
-            Toggle("启用窗口级 MRU 切换器（轻按一次秒切）", isOn: $settings.switcherEnabled)
-                .toggleStyle(.switch)
-
-            Picker("切换快捷键", selection: $settings.triggerMode) {
-                ForEach(SwitcherTriggerMode.allCases, id: \.self) { mode in
-                    Text(mode.displayTitle).tag(mode)
-                }
-            }
-            .disabled(!settings.switcherEnabled)
-
-            Toggle("融合 Google Chrome 最近访问标签页", isOn: $settings.includeChromeTabs)
-                .toggleStyle(.switch)
-                .disabled(!settings.switcherEnabled)
-            Toggle("融合 Microsoft Edge 最近访问标签页", isOn: $settings.includeEdgeTabs)
-                .toggleStyle(.switch)
-                .disabled(!settings.switcherEnabled)
-            Toggle("融合 Safari 最近访问标签页", isOn: $settings.includeSafariTabs)
-                .toggleStyle(.switch)
-                .disabled(!settings.switcherEnabled)
-
-            Text("轻按一下 \(settings.triggerMode.badge)+Tab 立即切回上一个窗口/标签页（不闪面板）；按住超过 0.12 秒或连按才展开列表，打字即可模糊搜索。")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-        }
-    }
-
     private var appToggleSection: some View {
         Section {
             if settings.appToggles.isEmpty {
-                Text("还没有常用应用槽位，点击下方「添加应用…」。")
+                Text("还没有常用应用，点击下方添加。")
                     .foregroundStyle(.secondary)
             }
             ForEach(settings.appToggles) { slot in
@@ -157,16 +161,16 @@ struct WindowWorkspaceSettingsView: View {
                             .foregroundStyle(.secondary)
                     }
                     .buttonStyle(.plain)
-                    .help("移除此槽位")
+                    .help("移除")
                 }
             }
             Button("添加应用…") {
                 ui.showingAppPicker = true
             }
         } header: {
-            Text("高频应用一键切换（聚焦 / 已聚焦再按隐藏）")
+            Text("应用直达")
         } footer: {
-            Text("默认不预绑任何快捷键，按需自行点击录制即可。")
+            Text("点击录制快捷键，按一次切到应用，再按隐藏。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }

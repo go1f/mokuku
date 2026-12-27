@@ -19,14 +19,16 @@ final class WindowWorkspaceExtension: NSObject {
         ExtensionRegistration(
             id: id,
             title: title,
-            detail: "四向比例循环缩放、跨屏投递、高频应用一键切换与 ⌘/⌥Tab 窗口/Chrome/Edge/Safari 标签页秒切。",
+            detail: "像 Windows 一样按窗口秒切，顺带切浏览器标签与分屏。",
             symbol: "macwindow.on.rectangle",
             builtIn: true
         ) { context in
             let ext = WindowWorkspaceExtension(
                 defaults: context.defaults,
+                workspace: context.workspace,
                 hotkeys: context.hotkeys,
                 chronicleBus: context.chronicleBus,
+                usage: context.usage,
                 openSettings: context.openSettings
             )
             ext.start()
@@ -40,21 +42,27 @@ final class WindowWorkspaceExtension: NSObject {
 
     private let hotkeys: GlobalHotkeyCenter
     private weak var chronicleBus: ChronicleBus?
+    private weak var usageTracker: UsageTracker?
 
     init(
         defaults: UserDefaults = .standard,
+        workspace: WorkspaceSensorService? = nil,
         hotkeys: GlobalHotkeyCenter? = nil,
         chronicleBus: ChronicleBus? = nil,
+        usage: UsageTracker? = nil,
         openSettings: @escaping () -> Void
     ) {
         self.settings = WindowWorkspaceSettings(defaults: defaults)
         self.hotkeys = hotkeys ?? GlobalHotkeyCenter.shared
         self.chronicleBus = chronicleBus
+        self.usageTracker = usage
         self.axController = WindowAXController()
         self.switcher = WorkspaceSwitcherController(
             settings: settings,
             axController: axController,
-            chronicleBus: chronicleBus
+            workspace: workspace,
+            chronicleBus: chronicleBus,
+            usage: usage
         )
         self.openSettingsAction = openSettings
         super.init()
@@ -93,12 +101,13 @@ final class WindowWorkspaceExtension: NSObject {
             guard let spec = settings.hotkey(for: entry.action) else { continue }
             hotkeys.register(owner: Self.id, id: entry.id, label: entry.label, spec: spec) { [weak self] in
                 guard let self else { return }
+                self.usageTracker?.track("tiling.\(entry.id)", surface: "hotkey")
                 self.axController.perform(entry.action)
                 self.chronicleBus?.emit(ChronicleIncomingEvent(
                     domain: "attention",
                     kind: "window_tiling",
                     appBundle: "com.kojyufu.mokuku",
-                    appName: "窗口与速切",
+                    appName: "切窗不迷路！",
                     title: entry.label
                 ))
             }
@@ -109,6 +118,7 @@ final class WindowWorkspaceExtension: NSObject {
             let bundleID = slot.bundleID
             let name = slot.displayName
             hotkeys.register(owner: Self.id, id: "toggle.\(slot.id.uuidString)", label: "切换 \(name)", spec: spec) { [weak self] in
+                self?.usageTracker?.track("app_toggle.trigger", surface: "hotkey", detail: bundleID)
                 self?.axController.toggleApp(bundleID: bundleID, displayName: name)
             }
         }
@@ -143,18 +153,22 @@ final class WindowWorkspaceExtension: NSObject {
     }
 
     @objc private func openSwitcher() {
+        usageTracker?.track("switcher.menu_open", surface: "menu")
         switcher.openInteractive()
     }
 
     @objc private func centerCurrentWindow() {
+        usageTracker?.track("tiling.tile.center", surface: "menu")
         axController.perform(.center)
     }
 
     @objc private func moveToNextDisplay() {
+        usageTracker?.track("tiling.tile.nextDisplay", surface: "menu")
         axController.perform(.nextDisplay)
     }
 
     @objc private func undoLastLayout() {
+        usageTracker?.track("tiling.tile.undo", surface: "menu")
         axController.perform(.undo)
     }
 

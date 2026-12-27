@@ -244,6 +244,8 @@ final class WorkspaceSwitcherController: ObservableObject {
     private let settings: WindowWorkspaceSettings
     private let axController: WindowAXController
     private weak var chronicleBus: ChronicleBus?
+    private weak var workspaceService: WorkspaceSensorService?
+    private weak var usageTracker: UsageTracker?
     let browserBridge = BrowserTabBridge()
     var chromeBridge: BrowserTabBridge { browserBridge }
     private let eventTap = OptionTabEventTap()
@@ -263,12 +265,23 @@ final class WorkspaceSwitcherController: ObservableObject {
     private var pointerMovedSinceOpen = false
     private var lastTrackedWindowKey: String?
     private var lastTrackedBrowserTabKeys: [SupportedBrowser: String] = [:]
+    private var lastCommitAt: TimeInterval = 0
+    private var lastCommittedKey: String?
+    private var lastBrowserRefreshAt: [SupportedBrowser: TimeInterval] = [:]
     private var isStarted = false
 
-    init(settings: WindowWorkspaceSettings, axController: WindowAXController, chronicleBus: ChronicleBus? = nil) {
+    init(
+        settings: WindowWorkspaceSettings,
+        axController: WindowAXController,
+        workspace: WorkspaceSensorService? = nil,
+        chronicleBus: ChronicleBus? = nil,
+        usage: UsageTracker? = nil
+    ) {
         self.settings = settings
         self.axController = axController
+        self.workspaceService = workspace
         self.chronicleBus = chronicleBus
+        self.usageTracker = usage
         self.panelController = WorkspaceSwitcherPanelController(controller: self)
         self.browserStatuses = browserBridge.allStatuses()
         bindEventTap()
@@ -294,6 +307,10 @@ final class WorkspaceSwitcherController: ObservableObject {
             }
         }
 
+        workspaceService?.setObserver(id: "window-workspace") { [weak self] obs in
+            self?.handleWorkspaceObservation(obs)
+        }
+
         pollTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 self?.sampleCurrentFocus()
@@ -302,20 +319,24 @@ final class WorkspaceSwitcherController: ObservableObject {
 
         syncEventTapState()
         sampleCurrentFocus()
+        refreshEnabledBrowsers()
     }
 
     func syncEventTapState() {
         eventTap.setTriggerMode(settings.triggerMode)
         guard !WindowWorkspaceExtension.disableSystemHooksForTesting else {
             eventTap.stop()
+            workspaceService?.release(consumerID: "window-workspace")
             return
         }
         if settings.switcherEnabled {
             if !eventTap.isRunning {
                 eventTap.start()
             }
+            workspaceService?.acquire(consumerID: "window-workspace", titlesEnabled: AXIsProcessTrusted())
         } else {
             eventTap.stop()
+            workspaceService?.release(consumerID: "window-workspace")
             close()
         }
         for browser in SupportedBrowser.allCases where !settings.isBrowserEnabled(browser) {
@@ -329,6 +350,8 @@ final class WorkspaceSwitcherController: ObservableObject {
         panelRevealWorkItem?.cancel()
         panelRevealWorkItem = nil
         eventTap.stop()
+        workspaceService?.setObserver(id: "window-workspace", handler: nil)
+        workspaceService?.release(consumerID: "window-workspace")
         pollTimer?.invalidate()
         pollTimer = nil
         if let workspaceObserver {
@@ -343,6 +366,7 @@ final class WorkspaceSwitcherController: ObservableObject {
     }
 
     func authorizeBrowser(_ browser: SupportedBrowser) {
+        usageTracker?.track("switcher.browser_authorize", surface: "settings", detail: browser.rawValue)
         browserBridge.requestAuthorizationAndRefresh(for: browser) { [weak self] _, activeKey, status in
             Task { @MainActor in
                 guard let self else { return }
@@ -554,13 +578,41 @@ final class WorkspaceSwitcherController: ObservableObject {
             return
         }
         let item = filteredItems[targetIndex]
+        let wasPanelShown = isPanelShown
+        let wasSearchActive = isSearchActive
+        let leavingItem = filteredItems.first
         close()
 
+        let trackAction: String
+        if wasSearchActive {
+            trackAction = "switcher.search_commit"
+        } else if wasPanelShown {
+            trackAction = "switcher.panel_commit"
+        } else {
+            trackAction = "switcher.quick_tap"
+        }
+        usageTracker?.track(trackAction, surface: "switcher")
+
         let now = Date().timeIntervalSinceReferenceDate
+        if let leaving = leavingItem, leaving.id != item.id {
+            switch leaving.kind {
+            case .window:
+                if mruTracker.scoreForWindow(key: leaving.id) <= 0 {
+                    mruTracker.recordWindowFocus(key: leaving.id, at: now - 0.001)
+                }
+            case let .chromeTab(windowID, _, _, url, _, _, browser):
+                let leavingKey = "\(browser.rawValue):\(windowID):\(url)"
+                if mruTracker.scoreForChromeTab(key: leavingKey) <= 0 {
+                    mruTracker.recordChromeTabFocus(key: leavingKey, at: now - 0.001)
+                }
+            }
+        }
+        lastCommitAt = now
         switch item.kind {
         case let .window(pid, windowNumber, _, _, title, _, _):
             mruTracker.recordWindowFocus(key: item.id, at: now)
             lastTrackedWindowKey = item.id
+            lastCommittedKey = item.id
             axController.focusWindow(pid: pid, windowNumber: windowNumber, title: title)
             chronicleBus?.emit(ChronicleIncomingEvent(
                 domain: "attention",
@@ -573,6 +625,7 @@ final class WorkspaceSwitcherController: ObservableObject {
             let key = "\(browser.rawValue):\(windowID):\(url)"
             mruTracker.recordChromeTabFocus(key: key, at: now)
             lastTrackedBrowserTabKeys[browser] = key
+            lastCommittedKey = key
             browserBridge.activateTab(browser: browser, windowID: windowID, tabIndex: tabIndex)
             chronicleBus?.emit(ChronicleIncomingEvent(
                 domain: "attention",
@@ -627,6 +680,29 @@ final class WorkspaceSwitcherController: ObservableObject {
         }
     }
 
+    private func handleWorkspaceObservation(_ obs: WorkspaceObservation) {
+        guard !WindowWorkspaceExtension.disableSystemHooksForTesting, settings.switcherEnabled else { return }
+        sampleCurrentFocus()
+        if let bundleID = obs.signal.bundleID,
+           let browser = SupportedBrowser.allCases.first(where: { $0.bundleID == bundleID }),
+           settings.isBrowserEnabled(browser) {
+            let now = Date().timeIntervalSinceReferenceDate
+            if now - (lastBrowserRefreshAt[browser] ?? 0) >= 0.3 {
+                lastBrowserRefreshAt[browser] = now
+                browserBridge.refresh(for: browser) { [weak self] _, activeKey, status in
+                    Task { @MainActor in
+                        guard let self else { return }
+                        self.browserStatuses[browser] = status
+                        if let activeKey, activeKey != self.lastTrackedBrowserTabKeys[browser] {
+                            self.lastTrackedBrowserTabKeys[browser] = activeKey
+                            self.mruTracker.recordChromeTabFocus(key: activeKey, at: Date().timeIntervalSinceReferenceDate)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     private func handleAppActivated(_ notification: Notification) {
         sampleCurrentFocus()
         guard let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
@@ -635,6 +711,8 @@ final class WorkspaceSwitcherController: ObservableObject {
               settings.isBrowserEnabled(browser) else {
             return
         }
+        let now = Date().timeIntervalSinceReferenceDate
+        lastBrowserRefreshAt[browser] = now
         browserBridge.refresh(for: browser) { [weak self] _, activeKey, status in
             Task { @MainActor in
                 guard let self else { return }
@@ -654,20 +732,28 @@ final class WorkspaceSwitcherController: ObservableObject {
             return
         }
         let now = Date().timeIntervalSinceReferenceDate
+        // 避免刚提交切窗的 150ms 过渡期内，尚未退出的旧前窗把 MRU 分数反向写回更高值
+        let withinCommitGrace = (now - lastCommitAt) < 0.15
         if let winKey = axController.currentFocusedWindowKey(), winKey != lastTrackedWindowKey {
-            lastTrackedWindowKey = winKey
-            mruTracker.recordWindowFocus(key: winKey, at: now)
+            if !withinCommitGrace || winKey == lastCommittedKey {
+                lastTrackedWindowKey = winKey
+                mruTracker.recordWindowFocus(key: winKey, at: now)
+            }
         }
         if let bundleID = front.bundleIdentifier,
            let browser = SupportedBrowser.allCases.first(where: { $0.bundleID == bundleID }),
-           settings.isBrowserEnabled(browser) {
-            browserBridge.refresh(for: browser) { [weak self] _, activeKey, status in
-                Task { @MainActor in
-                    guard let self else { return }
-                    self.browserStatuses[browser] = status
-                    if let activeKey, activeKey != self.lastTrackedBrowserTabKeys[browser] {
-                        self.lastTrackedBrowserTabKeys[browser] = activeKey
-                        self.mruTracker.recordChromeTabFocus(key: activeKey, at: Date().timeIntervalSinceReferenceDate)
+           settings.isBrowserEnabled(browser),
+           !withinCommitGrace {
+            if now - (lastBrowserRefreshAt[browser] ?? 0) >= 0.3 {
+                lastBrowserRefreshAt[browser] = now
+                browserBridge.refresh(for: browser) { [weak self] _, activeKey, status in
+                    Task { @MainActor in
+                        guard let self else { return }
+                        self.browserStatuses[browser] = status
+                        if let activeKey, activeKey != self.lastTrackedBrowserTabKeys[browser] {
+                            self.lastTrackedBrowserTabKeys[browser] = activeKey
+                            self.mruTracker.recordChromeTabFocus(key: activeKey, at: Date().timeIntervalSinceReferenceDate)
+                        }
                     }
                 }
             }
@@ -685,13 +771,15 @@ final class WorkspaceSwitcherController: ObservableObject {
             }
         }
         let activeWindowKey = axController.currentFocusedWindowKey() ?? lastTrackedWindowKey
+        let frontBundleID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
 
         allItems = mruTracker.buildOrderedItems(
             windows: windows,
             browserTabs: tabs,
             enabledBrowsers: enabled,
             activeWindowKey: activeWindowKey,
-            activeBrowserTabKeys: activeTabs
+            activeBrowserTabKeys: activeTabs,
+            activeAppBundleID: frontBundleID
         )
         applyFilter(resetSelection: !preserveSelection)
     }

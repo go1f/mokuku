@@ -138,7 +138,7 @@ private struct WorkspaceSwitcherView: View {
                     .font(.system(size: 14))
                     .focused($searchFocused)
             } else {
-                Text("窗口与 Chrome 标签页速切")
+                Text("切窗不迷路")
                     .font(.system(size: 13.5, weight: .semibold))
                     .foregroundStyle(.primary)
                 Spacer()
@@ -202,19 +202,38 @@ private struct WorkspaceSwitcherView: View {
     }
 
     private var footer: some View {
-        HStack(spacing: 12) {
-            Text("\(controller.triggerBadge) Tab 切换")
+        HStack(spacing: 10) {
+            keyHint("\(controller.triggerBadge) Tab", label: "切换")
             Text("轻按秒切")
-            Text("\(controller.triggerBadge) ⇧ Tab 反向")
-            Text("↵ 跳转")
-            Text("Esc 取消")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+            keyHint("⇧ Tab", label: "反向")
+            keyHint("↵", label: "跳转")
+            keyHint("Esc", label: "取消")
             Spacer()
             Text("\(controller.filteredItems.count) 项")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
         }
-        .font(.caption2)
-        .foregroundStyle(.secondary)
         .padding(.horizontal, 14)
-        .frame(height: 26)
+        .frame(height: 28)
+    }
+
+    private func keyHint(_ key: String, label: String) -> some View {
+        HStack(spacing: 4) {
+            Text(key)
+                .font(.system(size: 10, weight: .medium, design: .rounded))
+                .foregroundStyle(.primary.opacity(0.85))
+                .padding(.horizontal, 5)
+                .padding(.vertical, 1.5)
+                .background(
+                    RoundedRectangle(cornerRadius: 3.5, style: .continuous)
+                        .fill(Color.primary.opacity(0.08))
+                )
+            Text(label)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+        }
     }
 }
 

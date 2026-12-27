@@ -18,7 +18,7 @@ final class MokukuThread: NSObject, ObservableObject, NSMenuDelegate {
         ExtensionRegistration(
             id: "thread",
             title: "刚才干嘛来着？",
-            detail: "情绪渐进的手绘漫画大星轨（Thread），打通坐姿共鸣、飞书深度优化、长期主线记忆与分应用省流规则。",
+            detail: "切窗走神后，帮你接回刚才没做完的那条主线。",
             symbol: "sparkles",
             builtIn: true
         ) { context in
@@ -30,6 +30,7 @@ final class MokukuThread: NSObject, ObservableObject, NSMenuDelegate {
                 workspace: context.workspace,
                 lifecycle: context.lifecycle,
                 chronicleBus: context.chronicleBus,
+                usage: context.usage,
                 openSettings: context.openSettings,
                 memoryStorageURL: testDir?.appendingPathComponent("thread-memory.json"),
                 telemetryStorageURL: testDir?.appendingPathComponent("experience-telemetry.json"),
@@ -61,6 +62,7 @@ final class MokukuThread: NSObject, ObservableObject, NSMenuDelegate {
     private let ownsWorkspaceService: Bool
     private let lifecycleService: SystemLifecycleService?
     private weak var chronicleBus: ChronicleBus?
+    private weak var usageTracker: UsageTracker?
     let semantic = SemanticWorker()
     private let router = DisplayRouter()
     private let canvas = OrbitCanvasController()
@@ -216,6 +218,7 @@ final class MokukuThread: NSObject, ObservableObject, NSMenuDelegate {
         workspace: WorkspaceSensorService? = nil,
         lifecycle: SystemLifecycleService? = nil,
         chronicleBus: ChronicleBus? = nil,
+        usage: UsageTracker? = nil,
         defaults: UserDefaults = .standard,
         openSettings: @escaping () -> Void = {},
         coveredDisplays: @escaping @MainActor () -> Set<CGDirectDisplayID> = { PetFullscreenMonitor.coveredDisplays() },
@@ -231,6 +234,7 @@ final class MokukuThread: NSObject, ObservableObject, NSMenuDelegate {
         self.ownsWorkspaceService = (workspace == nil)
         self.lifecycleService = lifecycle
         self.chronicleBus = chronicleBus
+        self.usageTracker = usage
         self.memoryStore = ThreadMemoryStore(storageURL: memoryStorageURL)
         self.telemetryStore = ExperienceTelemetryStore(storageURL: telemetryStorageURL)
         self.attentionLedger = AttentionLedger(storageURL: attentionStorageURL)
@@ -276,9 +280,6 @@ final class MokukuThread: NSObject, ObservableObject, NSMenuDelegate {
         companion?.setHUDInterruptedObserver(id: "thread") { [weak self] in
             // 尊重用户手动拖走小灰猫，不强行抓回
             self?.catYielded = true
-        }
-        companion?.setContextMenuProvider(id: "thread") { [weak self] in
-            self?.buildCompanionContextMenuItems() ?? []
         }
         companion?.setVisibilityObserver(id: "thread") { [weak self] hiddenOrTucked in
             self?.handleCompanionVisibilityChanged(hiddenOrTucked)
@@ -344,7 +345,6 @@ final class MokukuThread: NSObject, ObservableObject, NSMenuDelegate {
 
         withdrawPastBubble()
         companion?.setHUDInterruptedObserver(id: "thread", handler: nil)
-        companion?.setContextMenuProvider(id: "thread", provider: nil)
         companion?.setVisibilityObserver(id: "thread", handler: nil)
         _ = companion?.followHUD(center: nil, left: left, emphasis: false, scale: 1)
 
@@ -1600,29 +1600,17 @@ final class MokukuThread: NSObject, ObservableObject, NSMenuDelegate {
         statusSubmenu.removeAllItems()
 
         let bloomItem = NSMenuItem(
-            title: phase == .open ? "收拢为墨咕对话框" : "展开未来·当下·过去星轨",
+            title: phase == .open ? "收起星轨" : "展开星轨",
             action: #selector(menuToggleBloom),
             keyEquivalent: ""
         )
         bloomItem.target = self
         statusSubmenu.addItem(bloomItem)
 
-        if let correctionItem = makeCorrectionMenuItem() {
-            statusSubmenu.addItem(correctionItem)
-        }
-
-        let demoItem = NSMenuItem(
-            title: demo ? "结束 26 秒星轨演示" : "播放 26 秒星轨演示",
-            action: #selector(menuToggleDemo),
-            keyEquivalent: ""
-        )
-        demoItem.target = self
-        statusSubmenu.addItem(demoItem)
-
         statusSubmenu.addItem(.separator())
 
         let settingsItem = NSMenuItem(
-            title: "「刚才干嘛来着？」设置…",
+            title: "设置…",
             action: #selector(menuOpenSettings),
             keyEquivalent: ""
         )
@@ -1630,126 +1618,106 @@ final class MokukuThread: NSObject, ObservableObject, NSMenuDelegate {
         statusSubmenu.addItem(settingsItem)
     }
 
-    private func buildCompanionContextMenuItems() -> [NSMenuItem] {
-        var items: [NSMenuItem] = []
-
-        let bloomItem = NSMenuItem(
-            title: phase == .open ? "收拢为墨咕对话框" : "展开星轨（刚才干嘛来着？）",
-            action: #selector(menuToggleBloom),
-            keyEquivalent: ""
-        )
-        bloomItem.target = self
-        items.append(bloomItem)
-
-        if let correctionItem = makeCorrectionMenuItem() {
-            items.append(correctionItem)
-        }
-
-        let demoItem = NSMenuItem(
-            title: demo ? "结束演示" : "播放星轨演示",
-            action: #selector(menuToggleDemo),
-            keyEquivalent: ""
-        )
-        demoItem.target = self
-        items.append(demoItem)
-
-        let settingsItem = NSMenuItem(
-            title: "「刚才干嘛来着？」设置…",
-            action: #selector(menuOpenSettings),
-            keyEquivalent: ""
-        )
-        settingsItem.target = self
-        items.append(settingsItem)
-
-        return items
-    }
-
     @objc private func menuToggleBloom() {
+        usageTracker?.track(phase == .open ? "thread.menu_fold" : "thread.menu_bloom", surface: "menu")
         if phase == .open { foldOrbit() } else { bloomOrbit() }
     }
-    @objc private func menuToggleDemo() { toggleDemo() }
-    @objc private func menuOpenSettings() { openSettingsAction() }
+    @objc private func menuToggleDemo() {
+        usageTracker?.track("thread.demo_toggle", surface: "settings")
+        toggleDemo()
+    }
+    @objc private func menuOpenSettings() {
+        usageTracker?.track("thread.menu_settings", surface: "menu")
+        openSettingsAction()
+    }
     @objc private func menuCorrectSameAsPast() { correctContext(.sameAsPast) }
     @objc private func menuCorrectPastCompleted() { correctContext(.pastCompleted) }
     @objc private func menuCorrectDistraction() { correctContext(.currentIsDistraction) }
 }
 
+@MainActor
+private final class ThreadSettingsUIState: ObservableObject {
+    @Published var showMemory = false
+    @Published var showMore = false
+}
+
 struct ThreadSettings: View {
     @ObservedObject var thread: MokukuThread
+    @StateObject private var ui = ThreadSettingsUIState()
 
     var body: some View {
         SettingsForm {
-            Section("刚才干嘛来着？（Thread 手绘星轨）") {
-                Picker("停靠侧翼", selection: $thread.left) {
-                    Text("右侧大圆弧").tag(false)
-                    Text("左侧大圆弧").tag(true)
+            Section {
+                Picker("星轨位置", selection: $thread.left) {
+                    Text("右侧").tag(false)
+                    Text("左侧").tag(true)
                 }
 
-                Toggle("收拢后用墨咕对话框助记「过去做的事」", isOn: $thread.pastBubbleReminder)
-                Toggle("按窗口标题识别跨应用任务", isOn: $thread.titles)
+                Toggle("收拢后用对话框提醒刚才的事", isOn: $thread.pastBubbleReminder)
+                Toggle("读取窗口标题关联任务", isOn: $thread.titles)
 
                 if thread.titles && !thread.trusted {
-                    Button("打开辅助功能设置…") {
+                    Button("去授权辅助功能…") {
                         NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")!)
                     }
                 }
-
-                Text("情绪渐进、绝不切窗瞬间突脸：切入新主线沉淀片刻后，大半径手绘圆弧缓缓浮现，把「未来 · 当下 · 过去」三件主线抱在圆圈内，墨咕稳坐标题末尾；收拢后不留空星球，交由墨咕原本的手绘对话框轻声助记刚才的事。100% 鼠标穿透，移近退透至 0.06。")
-                    .font(.callout)
+            } header: {
+                Text("显示")
+            } footer: {
+                Text("切入新任务片刻后柔和展开，鼠标靠近自动淡出。")
+                    .font(.caption)
                     .foregroundStyle(.secondary)
             }
 
-            Section("模型大脑（OpenAI 兼容接口）") {
-                Picker("调用频率", selection: $thread.trafficMode) {
+            Section("语义理解") {
+                Picker("模式", selection: $thread.trafficMode) {
                     ForEach(ModelTrafficMode.allCases) { mode in
                         Text(mode.label).tag(mode)
                     }
                 }
 
                 Text(thread.trafficMode.detail)
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-
-                TextField("服务地址", text: $thread.modelBaseURL, prompt: Text("http://127.0.0.1:3425/v1"))
-                TextField("模型名称", text: $thread.modelName, prompt: Text("group/bg-worker"))
-
-                HStack(spacing: 8) {
-                    SecureField(
-                        thread.hasStoredAPIKey ? "API 密钥（已存入钥匙串，输入新值可覆盖）" : "API 密钥（本机回环可留空）",
-                        text: $thread.apiKeyDraft
-                    )
-                    Button("保存") { thread.saveAPIKey() }
-                        .disabled(thread.apiKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    if thread.hasStoredAPIKey {
-                        Button("清除") { thread.clearAPIKey() }
-                    }
-                }
-
-                HStack(spacing: 10) {
-                    Button("填入本机 Magpie") { thread.applyLocalMagpiePreset() }
-                    Button(thread.modelTesting ? "测试中…" : "测试连接") { thread.testModelConnection() }
-                        .disabled(thread.modelTesting)
-                    Button("预览发送内容") { thread.openPayloadPreview() }
-                }
-
-                Text(thread.usageStats.compactSummary)
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-
-                if !thread.modelTestStatus.isEmpty {
-                    Text(thread.modelTestStatus)
-                        .font(.callout)
-                        .foregroundStyle(thread.modelTestOK == false ? Color.red : (thread.modelTestOK == true ? Color.green : Color.secondary))
-                }
-
-                Text("仅发送窗口标题、深层界面线索、脱敏文件名与已记住的忙碌主线，绝不截图或上传密码框、无痕窗口与正文输入；密钥仅存 macOS 钥匙串。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+
+                if thread.trafficMode != .off {
+                    TextField("服务地址", text: $thread.modelBaseURL, prompt: Text("http://127.0.0.1:3425/v1"))
+                    TextField("模型名称", text: $thread.modelName, prompt: Text("group/bg-worker"))
+
+                    HStack(spacing: 8) {
+                        SecureField(
+                            thread.hasStoredAPIKey ? "API 密钥（已存入钥匙串）" : "API 密钥（本机可留空）",
+                            text: $thread.apiKeyDraft
+                        )
+                        Button("保存") { thread.saveAPIKey() }
+                            .disabled(thread.apiKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        if thread.hasStoredAPIKey {
+                            Button("清除") { thread.clearAPIKey() }
+                        }
+                    }
+
+                    HStack(spacing: 10) {
+                        Button("使用本机 Magpie") { thread.applyLocalMagpiePreset() }
+                        Button(thread.modelTesting ? "测试中…" : "测试连接") { thread.testModelConnection() }
+                            .disabled(thread.modelTesting)
+                        Button("预览发送内容") { thread.openPayloadPreview() }
+                    }
+
+                    Text(thread.usageStats.compactSummary)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+
+                    if !thread.modelTestStatus.isEmpty {
+                        Text(thread.modelTestStatus)
+                            .font(.caption)
+                            .foregroundStyle(thread.modelTestOK == false ? Color.red : (thread.modelTestOK == true ? Color.green : Color.secondary))
+                    }
+                }
             }
 
             PresenceResonanceSection(presence: thread.presence)
 
-            Section("今日注意力四问") {
+            Section("今日注意力") {
                 LabeledContent {
                     Text(thread.fourLensSummary.durationLine)
                         .foregroundStyle(thread.fourLensSummary.hasData ? Color.primary : Color.secondary)
@@ -1780,27 +1748,24 @@ struct ThreadSettings: View {
                 }
 
                 HStack(spacing: 10) {
-                    Text("时间占比与事件频次独立分账，不互相污染，全部数据留在本机。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
                     Spacer(minLength: 8)
-                    Button("清空今日观测") {
+                    Button("清空今日") {
                         thread.clearAttentionLedger()
                     }
                     .disabled(!thread.fourLensSummary.hasData)
                 }
             }
 
-            Section("墨咕记忆与省流规则") {
-                Text("已记住 \(thread.memorySnapshot.mainlines.count) 条忙碌主线 · 已沉淀 \(thread.memorySnapshot.appRules.count) 条分应用省流规则 · 本地命中 \(thread.memorySnapshot.localRuleHits) 次（约省 \(thread.memorySnapshot.estimatedTokensSaved) tokens）")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-
-                if !thread.memorySnapshot.mainlines.isEmpty {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("最近忙碌主线")
-                            .font(.caption.weight(.semibold))
+            Section("记忆与更多") {
+                DisclosureGroup(
+                    "主线记忆与规则（\(thread.memorySnapshot.mainlines.count) 条 · \(thread.memorySnapshot.appRules.count) 规则）",
+                    isExpanded: $ui.showMemory
+                ) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("本地命中 \(thread.memorySnapshot.localRuleHits) 次（约省 \(thread.memorySnapshot.estimatedTokensSaved) tokens）")
+                            .font(.caption)
                             .foregroundStyle(.secondary)
+
                         ForEach(thread.memorySnapshot.mainlines.prefix(5)) { item in
                             HStack(alignment: .top, spacing: 8) {
                                 VStack(alignment: .leading, spacing: 2) {
@@ -1827,14 +1792,7 @@ struct ThreadSettings: View {
                                 .font(.caption)
                             }
                         }
-                    }
-                }
 
-                if !thread.memorySnapshot.appRules.isEmpty {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("已学分应用识别规则（本机零 token 清洗）")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.secondary)
                         ForEach(thread.memorySnapshot.appRules.prefix(6)) { rule in
                             HStack(alignment: .center, spacing: 8) {
                                 Toggle(isOn: Binding(
@@ -1842,7 +1800,7 @@ struct ThreadSettings: View {
                                     set: { thread.toggleAppRuleEnabled($0, id: rule.id) }
                                 )) {
                                     VStack(alignment: .leading, spacing: 2) {
-                                        Text("\(rule.appName)（\(rule.preferredSource.rawValue) · 学习 \(rule.learnedCount) 次）")
+                                        Text("\(rule.appName)（学习 \(rule.learnedCount) 次）")
                                             .font(.callout)
                                         if !rule.rationale.isEmpty {
                                             Text(rule.rationale)
@@ -1859,58 +1817,59 @@ struct ThreadSettings: View {
                                 .font(.caption)
                             }
                         }
+
+                        Button("清空记忆与规则") {
+                            thread.clearAllMemoryAndRules()
+                        }
+                        .disabled(thread.memorySnapshot.mainlines.isEmpty && thread.memorySnapshot.appRules.isEmpty)
                     }
+                    .padding(.top, 4)
                 }
 
-                HStack(spacing: 10) {
-                    Button("清空记忆与规则") {
-                        thread.clearAllMemoryAndRules()
+                DisclosureGroup("体验计划与演示", isExpanded: $ui.showMore) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Picker("用户体验计划", selection: $thread.telemetryLevel) {
+                            ForEach(ExperienceTelemetryLevel.allCases) { level in
+                                Text(level.label).tag(level)
+                            }
+                        }
+                        Text(thread.telemetrySummary)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+
+                        HStack(spacing: 10) {
+                            Button("预览脱敏数据") { thread.openTelemetryPreview() }
+                            Button("导出…") { thread.exportTelemetryPackage() }
+                            Button("清空") { thread.clearTelemetryRecords() }
+                        }
+
+                        if !thread.telemetryExportStatus.isEmpty {
+                            Text(thread.telemetryExportStatus)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+
+                        Divider()
+
+                        Button(thread.demo ? "结束演示" : "播放星轨演示") { thread.toggleDemo() }
+
+                        if !thread.demo && (thread.snapshot.current != nil || thread.snapshot.primaryReturn != nil) {
+                            HStack(spacing: 8) {
+                                Text("纠正当前判断")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                Button("同一件事") { thread.correctContext(.sameAsPast) }
+                                    .disabled(thread.snapshot.current == nil || thread.snapshot.primaryReturn == nil)
+                                Button("上件已完成") { thread.correctContext(.pastCompleted) }
+                                    .disabled(thread.snapshot.primaryReturn == nil)
+                                Button("临时看一眼") { thread.correctContext(.currentIsDistraction) }
+                                    .disabled(thread.snapshot.current == nil)
+                            }
+                            .controlSize(.small)
+                        }
                     }
-                    .disabled(thread.memorySnapshot.mainlines.isEmpty && thread.memorySnapshot.appRules.isEmpty)
+                    .padding(.top, 4)
                 }
-
-                Text("开启「不限量 · 深度记忆」后，墨咕会以更高频次理解你的窗口焦点，把飞书群聊/文档、IDE、浏览器等常用应用的噪音规律提炼为本地规则，切回低流量或离线后也能省 token 精准识别。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-
-            Section("用户体验计划（默认严格关闭）") {
-                Picker("参与级别", selection: $thread.telemetryLevel) {
-                    ForEach(ExperienceTelemetryLevel.allCases) { level in
-                        Text(level.label).tag(level)
-                    }
-                }
-
-                Text(thread.telemetryLevel.detail)
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-
-                Text(thread.telemetrySummary)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-
-                HStack(spacing: 10) {
-                    Button("预览脱敏数据") { thread.openTelemetryPreview() }
-                    Button("导出脱敏包…") { thread.exportTelemetryPackage() }
-                    Button("清空记录") { thread.clearTelemetryRecords() }
-                }
-
-                if !thread.telemetryExportStatus.isEmpty {
-                    Text(thread.telemetryExportStatus)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-
-                Text("所有记录均先经本地强脱敏器抹除邮箱、URL、路径、单号与私人文件名，绝不后台静默上传；导出前可逐字预览，随时一键清空。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-
-            Section("星轨演示") {
-                Button(thread.demo ? "结束演示" : "播放 26 秒星轨演示") { thread.toggleDemo() }
-                Text("依次展示大半径圆圈内「未来·当下·过去」三线星轨、墨咕跟在标题末尾，以及优雅收拢交给墨咕原本对话框的过程。")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
             }
 
             HUDDiagnosticSection(session: thread.diagnostics, titles: thread.titles)
@@ -1977,17 +1936,10 @@ private struct PresenceResonanceSection: View {
     @ObservedObject var presence: CompanionPresenceHub
 
     var body: some View {
-        Section("眼睛 × 脑子共鸣") {
-            Text(presence.resonanceSummary)
-                .font(.callout.weight(.medium))
-
-            Toggle("离座 2 分钟后回座自动展开星轨递线头", isOn: $presence.returnToDeskEnabled)
-            Toggle("深度专注（30 分钟+）顺延下颌自检至切窗缝隙", isOn: $presence.flowDeferralEnabled)
-            Toggle("深夜或坐姿疲态叠加高频切窗时轻声提醒", isOn: $presence.fatigueResonanceEnabled)
-
-            Text("同时开启「同学请注意坐姿！」与「刚才干嘛来着？」后自动联动：严重歪头告警永远优先不被压制，仅错峰温和自检；一切状态均留在本机内存。")
-                .font(.caption)
-                .foregroundStyle(.secondary)
+        Section("跨插件联动") {
+            Toggle("离座归来展开星轨", isOn: $presence.returnToDeskEnabled)
+            Toggle("深度专注时延后下颌自检", isOn: $presence.flowDeferralEnabled)
+            Toggle("疲态或深夜切窗轻声提醒", isOn: $presence.fatigueResonanceEnabled)
         }
     }
 }

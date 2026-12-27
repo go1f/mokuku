@@ -48,9 +48,9 @@ public enum SwitcherTriggerMode: String, CaseIterable, Codable, Equatable, Senda
 
     public var displayTitle: String {
         switch self {
-        case .commandTab: return "⌘ Tab（替换系统切换）"
-        case .optionTab: return "⌥ Tab（保留系统 ⌘Tab）"
-        case .both: return "⌘ Tab 与 ⌥ Tab 均可"
+        case .commandTab: return "⌘ Tab（替换系统切窗）"
+        case .optionTab: return "⌥ Tab（保留系统 ⌘ Tab）"
+        case .both: return "⌘ Tab 与 ⌥ Tab"
         }
     }
 
@@ -58,7 +58,7 @@ public enum SwitcherTriggerMode: String, CaseIterable, Codable, Equatable, Senda
         switch self {
         case .commandTab: return "⌘"
         case .optionTab: return "⌥"
-        case .both: return "⌘/⌥"
+        case .both: return "⌘ / ⌥"
         }
     }
 }
@@ -359,7 +359,8 @@ public struct SwitcherMRUTracker: Sendable {
         browserTabs: [BrowserTabRecord],
         enabledBrowsers: Set<SupportedBrowser>,
         activeWindowKey: String?,
-        activeBrowserTabKeys: [SupportedBrowser: String]
+        activeBrowserTabKeys: [SupportedBrowser: String],
+        activeAppBundleID: String? = nil
     ) -> [SwitcherItem] {
         var combined: [(item: SwitcherItem, isCurrent: Bool, score: Double, originalOrder: Int)] = []
         var orderCounter = 0
@@ -370,6 +371,9 @@ public struct SwitcherMRUTracker: Sendable {
                 .map(\.browser)
         )
         let mergedBundleIDs = Set(activeMergedBrowsers.map(\.bundleID))
+        let resolvedFrontBundleID = activeAppBundleID ?? activeWindowKey.flatMap { key in
+            windows.first(where: { $0.id == key })?.bundleID
+        }
 
         for win in windows {
             if mergedBundleIDs.contains(win.bundleID) {
@@ -402,8 +406,14 @@ public struct SwitcherMRUTracker: Sendable {
                 seenIDs.insert(itemID)
                 let score = chromeTabScores[tab.mruKey] ?? chromeTabScores[itemID] ?? 0
                 let activeKeyForBrowser = activeBrowserTabKeys[tab.browser]
-                let isCurrent = (activeKeyForBrowser != nil &&
-                                 (tab.mruKey == activeKeyForBrowser || itemID == activeKeyForBrowser))
+                let browserIsFrontmost: Bool = {
+                    if let resolvedFrontBundleID {
+                        return resolvedFrontBundleID == tab.browser.bundleID
+                    }
+                    return activeWindowKey == nil
+                }()
+                let isCurrent = browserIsFrontmost && activeKeyForBrowser != nil &&
+                    (tab.mruKey == activeKeyForBrowser || itemID == activeKeyForBrowser)
                 let title = tab.title.trimmingCharacters(in: .whitespacesAndNewlines)
                 let host = tab.host
                 let subtitle = host.isEmpty

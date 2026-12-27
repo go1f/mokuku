@@ -79,7 +79,7 @@ struct MokukuSettingsView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 4) {
                 sidebarRow("伙伴", symbol: "pawprint", page: .companion)
-                sidebarRow("拓展", symbol: "puzzlepiece.extension", page: .extensions)
+                sidebarRow("插件", symbol: "puzzlepiece.extension", page: .extensions)
                 let configurable = extensions.enabledEntries.filter {
                     extensions.active[$0.id]?.configuration != nil || extensions.active[$0.id]?.artwork != nil
                 }
@@ -148,7 +148,7 @@ struct MokukuSettingsView: View {
         switch host.settingsPage ?? .companion {
         case .companion: "伙伴"
         case .updates: "软件更新"
-        case .extensions: "拓展"
+        case .extensions: "插件"
         case .configuration(let id): extensions.enabledEntries.first { $0.id == id }?.title ?? "插件配置"
         }
     }
@@ -186,9 +186,9 @@ struct MokukuSettingsView: View {
                         detail: "自动收纳，靠近探头"
                     )
                     GestureGuideCard(
-                        symbol: "sparkles",
+                        symbol: "gearshape",
                         title: "右键伙伴",
-                        detail: "展开星轨，一秒纠偏"
+                        detail: "快速打开设置"
                     )
                     GestureGuideCard(
                         symbol: "video",
@@ -213,7 +213,7 @@ struct MokukuSettingsView: View {
                     host.settingsPage = .extensions
                 } label: {
                     HStack(spacing: 8) {
-                        Text("拓展与插件")
+                        Text("插件")
                         Spacer()
                         let enabledCount = extensions.enabledEntries.count
                         Text(enabledCount > 0 ? "已启用 \(enabledCount) 项" : "未启用")
@@ -662,7 +662,7 @@ private struct ExtensionsSettings: View {
             }
 
             if !manager.availableBuiltInEntries.isEmpty {
-                Section("内置插件（离线可用）") {
+                Section("内置插件") {
                     ForEach(manager.availableBuiltInEntries) { entry in
                         LabeledContent {
                             HStack(spacing: 6) {
@@ -678,49 +678,26 @@ private struct ExtensionsSettings: View {
                 }
             }
 
-            Section("本地即插即用插件（支持单插件原地热更）") {
-                if manager.availableExternalEntries.isEmpty {
-                    Text("将 *.mokukuplugin 放入本地插件目录，无需重编译 Mokuku 即可即插即用或单独热更新。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                } else {
-                    ForEach(manager.availableExternalEntries) { entry in
-                        LabeledContent {
-                            HStack(spacing: 6) {
-                                pluginUpdateControl(for: entry)
-                                Button("启用") { manager.installAndEnable(entry.id) }
-                                    .buttonStyle(.borderedProminent)
-                                    .accessibilityLabel("启用" + entry.title)
-                            }
-                        } label: {
-                            extensionLabel(entry, badge: "本地")
-                        }
-                    }
-                }
-                HStack(spacing: 8) {
-                    Button("扫描本地插件") { manager.reloadExternalPlugins() }
-                    Button("检查插件更新") { manager.checkPluginUpdates() }
-                        .disabled(updater.checking)
-                    Button("打开插件目录") {
-                        let dir = ExternalPluginLoader.defaultDirectory
-                        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-                        NSWorkspace.shared.open(dir)
-                    }
-                }
-                if !updater.lastCheckedNotice.isEmpty {
-                    Text(updater.lastCheckedNotice)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-            }
-
-            Section("插件商店") {
+            Section("更多插件与更新") {
                 if manager.catalogStatus == .loading {
-                    ProgressView("正在读取商店…").controlSize(.small)
+                    ProgressView("正在检查商店…").controlSize(.small)
                 }
                 if manager.catalogStatus == .failed {
-                    Text("离线模式：内置插件可直接启用；远程插件商店暂不可用。")
+                    Text("商店暂不可用，内置插件仍可直接使用。")
+                        .font(.caption)
                         .foregroundStyle(.secondary)
+                }
+                ForEach(manager.availableExternalEntries) { entry in
+                    LabeledContent {
+                        HStack(spacing: 6) {
+                            pluginUpdateControl(for: entry)
+                            Button("启用") { manager.installAndEnable(entry.id) }
+                                .buttonStyle(.borderedProminent)
+                                .accessibilityLabel("启用" + entry.title)
+                        }
+                    } label: {
+                        extensionLabel(entry, badge: "本地")
+                    }
                 }
                 ForEach(updater.downloadablePlugins) { item in
                     LabeledContent {
@@ -753,14 +730,6 @@ private struct ExtensionsSettings: View {
                         }
                     }
                 }
-                if manager.catalogStatus == .loaded && manager.remoteCatalogEntries.isEmpty && updater.downloadablePlugins.isEmpty {
-                    Text(
-                        manager.builtInEntries.isEmpty
-                            ? "暂无适用于当前版本的插件。"
-                            : "当前版本暂无额外远端插件，内置插件均可离线使用。"
-                    )
-                    .foregroundStyle(.secondary)
-                }
                 ForEach(manager.remoteCatalogEntries) { entry in
                     LabeledContent {
                         if manager.installed[entry.id] != nil {
@@ -771,8 +740,32 @@ private struct ExtensionsSettings: View {
                         }
                     } label: { extensionLabel(entry) }
                 }
-                Button("刷新商店") { manager.requestCatalog() }
-                    .disabled(manager.catalogStatus == .loading)
+                if manager.catalogStatus == .loaded
+                    && manager.availableExternalEntries.isEmpty
+                    && manager.remoteCatalogEntries.isEmpty
+                    && updater.downloadablePlugins.isEmpty {
+                    Text("当前版本暂无额外插件。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                HStack(spacing: 8) {
+                    Button("检查更新") {
+                        manager.requestCatalog()
+                        manager.checkPluginUpdates()
+                    }
+                    .disabled(updater.checking || manager.catalogStatus == .loading)
+                    Button("扫描本地") { manager.reloadExternalPlugins() }
+                    Button("打开目录") {
+                        let dir = ExternalPluginLoader.defaultDirectory
+                        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                        NSWorkspace.shared.open(dir)
+                    }
+                }
+                if !updater.lastCheckedNotice.isEmpty {
+                    Text(updater.lastCheckedNotice)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
             }
         }
     }

@@ -58,6 +58,7 @@ struct ExtensionContext {
     var input: InputSensorService { services.input }
     var hotkeys: GlobalHotkeyCenter { services.hotkeys }
     var chronicleBus: ChronicleBus { services.chronicleBus }
+    var usage: UsageTracker { services.usage }
 
     init(
         companion: CompanionStage?,
@@ -115,7 +116,7 @@ struct ExtensionRegistration: Identifiable {
     static var defaultHostVersion: String {
         let short = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String)?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        return short.isEmpty ? "2.5.1" : short
+        return short.isEmpty ? "2.5.2" : short
     }
 
     init(
@@ -199,6 +200,7 @@ final class ExtensionManager: ObservableObject {
     var input: InputSensorService { services.input }
     var hotkeys: GlobalHotkeyCenter { services.hotkeys }
     var chronicleBus: ChronicleBus { services.chronicleBus }
+    var usage: UsageTracker { services.usage }
     private var catalogTask: Task<Void, Never>?
     private let fetchCatalog: @Sendable () async throws -> ExtensionCatalog
     weak var companion: CompanionStage?

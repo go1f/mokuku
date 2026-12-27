@@ -40,6 +40,16 @@ final class CompanionHost: NSObject, ObservableObject {
     @Published var settingsPage: SettingsPage? = .companion {
         didSet {
             if settingsPage == .extensions { extensions.requestCatalog(onlyIfIdle: true) }
+            if let page = settingsPage, oldValue != page {
+                let key: String
+                switch page {
+                case .companion: key = "companion"
+                case .updates: key = "updates"
+                case .extensions: key = "extensions"
+                case .configuration(let id): key = id
+                }
+                services.usage.track("settings.page.\(key)", surface: "settings")
+            }
         }
     }
     @Published private(set) var companionQuipIndex: Int = 0
@@ -53,6 +63,7 @@ final class CompanionHost: NSObject, ObservableObject {
     func petCompanionInSettings() {
         companionQuipIndex += 1
         lastCompanionPetTime = Date().timeIntervalSinceReferenceDate
+        services.usage.track("settings.pet_cat", surface: "settings")
     }
 
     var appVersionSummary: String {
@@ -93,6 +104,7 @@ final class CompanionHost: NSObject, ObservableObject {
     var clipboard: ClipboardSensorService { services.clipboard }
     var input: InputSensorService { services.input }
     var chronicleBus: ChronicleBus { services.chronicleBus }
+    var usage: UsageTracker { services.usage }
     let appearance: CompanionAppearance
     let extensions: ExtensionManager
     let updater: AppUpdater
@@ -126,6 +138,19 @@ final class CompanionHost: NSObject, ObservableObject {
         extensions.openSettings = { [weak self] id in self?.showExtensionSettings(id) }
         extensions.onChange = { [weak self] id, enabled in self?.extensionsChanged(id, enabled: enabled) }
         appearance.activate()
+        appearance.pet?.setContextMenuProvider(id: "host") { [weak self] in
+            guard let self else { return [] }
+            let item = NSMenuItem(
+                title: "打开设置…",
+                action: #selector(self.showSettingsFromCatContextMenu),
+                keyEquivalent: ""
+            )
+            item.target = self
+            return [item]
+        }
+        appearance.pet?.onInteractionTracked = { [weak self] action, surface in
+            self?.services.usage.track(action, surface: surface)
+        }
         extensions.companion = appearance.pet
         extensions.restore()
         if presentsOnScreen {
@@ -145,6 +170,9 @@ final class CompanionHost: NSObject, ObservableObject {
     }
 
     private func extensionsChanged(_ id: String?, enabled: Bool) {
+        if let id {
+            services.usage.track("plugin.\(enabled ? "enable" : "disable").\(id)", surface: "settings")
+        }
         let activated = id.flatMap { extensions.active[$0]?.artwork }
         let remembered = availableArtwork.first { $0.id == appearance.selectedID }
         adopt((enabled ? activated : nil) ?? remembered ?? .cat)
@@ -158,6 +186,14 @@ final class CompanionHost: NSObject, ObservableObject {
     }
 
     @objc func showSettings() { settings.show(MokukuSettingsView(host: self), activate: presentsOnScreen) }
+    @objc private func showSettingsFromCatContextMenu() {
+        services.usage.track("cat.right_click.settings", surface: "companion")
+        showSettings()
+    }
+    @objc private func showSettingsFromStatusMenu() {
+        services.usage.track("menu.settings", surface: "menu")
+        showSettings()
+    }
     @objc func showUpdateSettings() { settingsPage = .updates; showSettings() }
     @objc func showExtensions() { settingsPage = .extensions; showSettings() }
     func showExtensionSettings(_ id: String) {
@@ -199,7 +235,7 @@ final class CompanionHost: NSObject, ObservableObject {
             statusMenu.addItem(row)
         }
         if !statusMenu.items.isEmpty { statusMenu.addItem(.separator()) }
-        addItem(statusMenu, "设置…", #selector(showSettings), self)
+        addItem(statusMenu, "设置…", #selector(showSettingsFromStatusMenu), self)
         statusMenu.addItem(.separator())
         addItem(statusMenu, "退出 Mokuku", #selector(NSApplication.terminate(_:)), NSApp)
     }

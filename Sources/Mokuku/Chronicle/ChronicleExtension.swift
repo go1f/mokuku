@@ -19,7 +19,7 @@ enum ChronicleExtension {
         ExtensionRegistration(
             id: id,
             title: title,
-            detail: "给 AI 读的静默记忆底座：本地 SQLite + FTS5 + 关键帧 + L3 脱敏输入，附只读 CLI。",
+            detail: "给本机 AI 读的静默日常记忆库，不打扰你工作。",
             symbol: "cylinder.split.1x2",
             builtIn: true
         ) { context in
@@ -32,6 +32,7 @@ enum ChronicleExtension {
                 lifecycle: context.lifecycle,
                 presence: context.presence,
                 chronicleBus: context.chronicleBus,
+                usage: context.usage,
                 defaults: context.defaults,
                 databaseURL: dir?.appendingPathComponent("chronicle.db"),
                 blobsURL: dir?.appendingPathComponent("chronicle-blobs", isDirectory: true)
@@ -71,6 +72,7 @@ final class ChronicleController: ObservableObject {
     private let lifecycle: SystemLifecycleService
     private let presence: CompanionPresenceHub
     private let chronicleBus: ChronicleBus
+    private weak var usageTracker: UsageTracker?
 
     private var started = false
     private var tickTask: Task<Void, Never>?
@@ -181,6 +183,7 @@ final class ChronicleController: ObservableObject {
         lifecycle: SystemLifecycleService,
         presence: CompanionPresenceHub,
         chronicleBus: ChronicleBus,
+        usage: UsageTracker? = nil,
         defaults: UserDefaults = .standard,
         databaseURL: URL? = nil,
         blobsURL: URL? = nil
@@ -192,6 +195,7 @@ final class ChronicleController: ObservableObject {
         self.lifecycle = lifecycle
         self.presence = presence
         self.chronicleBus = chronicleBus
+        self.usageTracker = usage
         self.defaults = defaults
         self.store = ChronicleStore(databaseURL: databaseURL, blobsDirectoryURL: blobsURL)
 
@@ -304,6 +308,7 @@ final class ChronicleController: ObservableObject {
     }
 
     func clearToday() {
+        usageTracker?.track("chronicle.clear_today", surface: "settings")
         let today = ChronicleStore.dayKey(for: Date())
         Task { [weak self, store] in
             await store.clearDay(today)
@@ -316,6 +321,7 @@ final class ChronicleController: ObservableObject {
     }
 
     func clearAll() {
+        usageTracker?.track("chronicle.clear_all", surface: "settings")
         Task { [weak self, store] in
             await store.clearAll()
             let next = await store.stats(days: 30)
@@ -327,6 +333,7 @@ final class ChronicleController: ObservableObject {
     }
 
     func copyCLICommand() {
+        usageTracker?.track("chronicle.copy_cli", surface: "settings")
         let cmd = "mokuku-chronicle stats --json"
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(cmd, forType: .string)
@@ -758,38 +765,42 @@ final class ChronicleController: ObservableObject {
     }
 }
 
+@MainActor
+private final class ChronicleSettingsUIState: ObservableObject {
+    @Published var showAdvanced = false
+    @Published var showCLI = false
+}
+
 struct ChronicleSettings: View {
     @ObservedObject var controller: ChronicleController
+    @StateObject private var ui = ChronicleSettingsUIState()
 
     var body: some View {
         SettingsForm {
-            Section("偷记小本本（给 AI 读的静默记忆底座）") {
-                Text("零主界面、零监控仪表盘：把身体节律、注意力事件与关键帧统一写入本机 SQLite + FTS5（0o600），供你的 DSH、CyberKukuMe 或其他本地 Agent 只读检索。")
-                    .font(.callout)
+            Section {
+                Toggle("坐姿与在座节奏", isOn: $controller.recordBodyTelemetry)
+                Toggle("窗口切换与专注脉络", isOn: $controller.recordWorkspaceEvents)
+                Toggle("定时低清关键帧", isOn: $controller.recordKeyframes)
+                Toggle("键盘输入与打字节奏", isOn: $controller.recordInputTelemetry)
+                Toggle("剪贴板文本与粘贴去向", isOn: $controller.recordClipboard)
+                Toggle("识别截图文字", isOn: $controller.recordClipboardImageOCR)
+                    .disabled(!controller.recordClipboard)
+            } header: {
+                Text("记录内容")
+            } footer: {
+                Text("所有数据仅存本机，自动跳过密码框与密码管理器，敏感密钥自动脱敏。")
+                    .font(.caption)
                     .foregroundStyle(.secondary)
-
-                Toggle("归档生理状态切片（30 秒聚合，不按 6Hz 写库）", isOn: $controller.recordBodyTelemetry)
-                Toggle("归档工作流与注意力事件（复用共享 AXObserver）", isOn: $controller.recordWorkspaceEvents)
-                Toggle("抓拍低分辨率关键帧（640×360 HEIC）", isOn: $controller.recordKeyframes)
-                Toggle("允许坐姿插件关闭时后台独立开摄像头", isOn: $controller.allowBackgroundCamera)
-
-                Stepper("定时关键帧间隔：\(controller.keyframeIntervalMinutes) 分钟", value: $controller.keyframeIntervalMinutes, in: 1...30)
-                Stepper("关键帧滚动保留：\(controller.keyframeRetentionDays) 天", value: $controller.keyframeRetentionDays, in: 1...365)
             }
 
-            Section("L3 全量输入采集（默认脱敏护栏）") {
-                Toggle("归档键盘语句与输入节奏（30 秒聚合）", isOn: $controller.recordInputTelemetry)
-                Toggle("归档剪贴板内容并关联 ⌘V 粘贴目标", isOn: $controller.recordClipboard)
-                Toggle("识别剪贴板图片文字（本地 Vision OCR）", isOn: $controller.recordClipboardImageOCR)
-                    .disabled(!controller.recordClipboard)
-
-                LabeledContent("输入监控权限") {
+            Section("权限") {
+                LabeledContent("输入监控") {
                     HStack(spacing: 8) {
-                        Text(controller.hasInputMonitoringAccess ? "已授权" : "未授权")
+                        Text(controller.hasInputMonitoringAccess ? "已就绪" : "未授权")
                             .font(.caption.weight(.medium))
                             .foregroundStyle(controller.hasInputMonitoringAccess ? .green : .secondary)
                         if !controller.hasInputMonitoringAccess {
-                            Button("前往授权输入监控") {
+                            Button("去授权") {
                                 controller.requestInputMonitoringAccess()
                             }
                         }
@@ -798,43 +809,47 @@ struct ChronicleSettings: View {
                         }
                     }
                 }
-
-                Text("默认自动跳过密码框（IsSecureEventInputEnabled）、跳过密码管理器隐藏剪贴板（ConcealedType），并对 API Key / JWT / 私钥自动脱敏。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
             }
             .onAppear {
                 controller.refreshInputMonitoringPermission()
             }
 
-            Section("本机存储与统计") {
-                LabeledContent("事件总数（近 30 天）", value: "\(controller.stats.totalEvents) 条")
-                LabeledContent("关键帧数（近 30 天）", value: "\(controller.stats.totalKeyframes) 张")
-                LabeledContent("数据库占用", value: Self.formatBytes(controller.stats.databaseBytes))
-                LabeledContent("关键帧占用", value: Self.formatBytes(controller.stats.keyframesDirBytes))
+            Section("本机数据") {
+                LabeledContent("事件（近 30 天）", value: "\(controller.stats.totalEvents) 条")
+                LabeledContent("关键帧（近 30 天）", value: "\(controller.stats.totalKeyframes) 张")
+                LabeledContent("占用空间", value: Self.formatBytes(controller.stats.databaseBytes + controller.stats.keyframesDirBytes))
                 HStack(spacing: 10) {
-                    Button("刷新统计") { controller.refreshStats() }
+                    Button("刷新") { controller.refreshStats() }
                     Button("清空今日") { controller.clearToday() }
-                    Button("清空全部") { controller.clearAll() }
+                    Button("清空全部", role: .destructive) { controller.clearAll() }
                 }
-            }
 
-            Section("AI 只读查询入口（CLI）") {
-                Text(verbatim: "mokuku-chronicle stats --json\nmokuku-chronicle timeline --domain input --limit 20 --json\nmokuku-chronicle query \"飞书\" --days 7 --json\nmokuku-chronicle keyframes --json\nmokuku-chronicle export --days 7 --format markdown")
-                    .font(.system(.caption, design: .monospaced))
-                    .textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(8)
-                    .background(Color(nsColor: .textBackgroundColor))
-                    .clipShape(RoundedRectangle(cornerRadius: 6))
+                DisclosureGroup("高级选项", isExpanded: $ui.showAdvanced) {
+                    Toggle("坐姿关闭时后台仍使用摄像头", isOn: $controller.allowBackgroundCamera)
+                    Stepper("关键帧间隔：\(controller.keyframeIntervalMinutes) 分钟", value: $controller.keyframeIntervalMinutes, in: 1...30)
+                    Stepper("关键帧保留：\(controller.keyframeRetentionDays) 天", value: $controller.keyframeRetentionDays, in: 1...365)
+                }
 
-                HStack(spacing: 10) {
-                    Button("复制命令") { controller.copyCLICommand() }
-                    if !controller.actionNotice.isEmpty {
-                        Text(controller.actionNotice)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                DisclosureGroup("本机 AI 查询命令", isExpanded: $ui.showCLI) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(verbatim: "mokuku-chronicle stats --json\nmokuku-chronicle timeline --domain input --limit 20 --json\nmokuku-chronicle query \"飞书\" --days 7 --json\nmokuku-chronicle keyframes --json\nmokuku-chronicle usage --json\nmokuku-chronicle export --days 7 --format markdown")
+                            .font(.system(.caption, design: .monospaced))
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(8)
+                            .background(Color(nsColor: .textBackgroundColor))
+                            .clipShape(RoundedRectangle(cornerRadius: 6))
+
+                        HStack(spacing: 10) {
+                            Button("复制命令") { controller.copyCLICommand() }
+                            if !controller.actionNotice.isEmpty {
+                                Text(controller.actionNotice)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
                     }
+                    .padding(.top, 4)
                 }
             }
         }

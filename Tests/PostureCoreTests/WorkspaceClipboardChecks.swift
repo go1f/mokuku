@@ -13,6 +13,8 @@ struct WorkspaceClipboardChecks {
         expectEqual(HotkeySpec.cmdShiftC.displayString, "⇧⌘C")
         expectEqual(HotkeySpec.cmdCtrlOptRight.displayString, "⌃⌥⌘→")
         expectEqual(HotkeySpec.optTab.displayString, "⌥Tab")
+        expectEqual(HotkeySpec.cmdShiftC.displayTokens, ["⇧", "⌘", "C"])
+        expectEqual(HotkeySpec.cmdCtrlOptRight.spacedDisplayString, "⌃ ⌥ ⌘ →")
         expectEqual(HotkeySpec.cmdCtrlC.modifiers.carbonFlags, 256 | 4096)
 
         let data = try JSONEncoder().encode(HotkeySpec.cmdCtrlOptLeft)
@@ -276,6 +278,47 @@ struct WorkspaceClipboardChecks {
             activeBrowserTabKeys: [:]
         )
         expectTrue(partial.contains(where: { $0.id == "w3" }))
+
+        // 前台是非浏览器应用（如 Antigravity）时，各浏览器的活跃标签页不得抢占 index 0
+        let winAG = SwitcherItem(id: "win:99:1", title: "Antigravity", subtitle: "", appName: "Antigravity", bundleID: "com.google.antigravity", displayName: "", kind: .window(pid: 99, windowNumber: 1, bundleID: "com.google.antigravity", appName: "Antigravity", title: "Antigravity", displayName: "", isMinimized: false))
+        var mru = SwitcherMRUTracker()
+        mru.recordWindowFocus(key: "win:99:1", at: 100)
+        mru.recordChromeTabFocus(key: tabs[0].mruKey, at: 90)
+        let frontAG = mru.buildOrderedItems(
+            windows: [winAG, winChrome, winEdge, winSafari],
+            browserTabs: tabs,
+            enabledBrowsers: [.chrome, .edge, .safari],
+            activeWindowKey: "win:99:1",
+            activeBrowserTabKeys: [.chrome: tabs[0].mruKey, .edge: tabs[1].mruKey, .safari: tabs[2].mruKey],
+            activeAppBundleID: "com.google.antigravity"
+        )
+        expectEqual(frontAG[0].id, "win:99:1")
+        expectEqual(frontAG[1].id, tabs[0].mruKey)
+
+        // 连续模拟 A -> B -> 轻按切回 A -> 轻按切回 B（含窗口 <-> Chrome 标签页互切）
+        mru.recordChromeTabFocus(key: tabs[0].mruKey, at: 200)
+        let atB = mru.buildOrderedItems(
+            windows: [winAG, winChrome],
+            browserTabs: [tabs[0]],
+            enabledBrowsers: [.chrome],
+            activeWindowKey: nil,
+            activeBrowserTabKeys: [.chrome: tabs[0].mruKey],
+            activeAppBundleID: SupportedBrowser.chrome.bundleID
+        )
+        expectEqual(atB[0].id, tabs[0].mruKey)
+        expectEqual(atB[SwitcherMRUTracker.initialSelectionIndex(itemCount: atB.count)].id, "win:99:1")
+
+        mru.recordWindowFocus(key: "win:99:1", at: 300)
+        let backAtA = mru.buildOrderedItems(
+            windows: [winAG, winChrome],
+            browserTabs: [tabs[0]],
+            enabledBrowsers: [.chrome],
+            activeWindowKey: "win:99:1",
+            activeBrowserTabKeys: [.chrome: tabs[0].mruKey],
+            activeAppBundleID: "com.google.antigravity"
+        )
+        expectEqual(backAtA[0].id, "win:99:1")
+        expectEqual(backAtA[SwitcherMRUTracker.initialSelectionIndex(itemCount: backAtA.count)].id, tabs[0].mruKey)
     }
 
     func switcherGestureQuickTap() throws {

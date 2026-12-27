@@ -62,6 +62,7 @@ enum CompanionHostChecks {
         try require(WorkspaceSensorService.check(), "WorkspaceSensorService.check failed")
         try require(ClipboardSensorService.check(), "ClipboardSensorService.check failed")
         try require(InputSensorService.check(), "InputSensorService.check failed")
+        try require(UsageTracker.check(), "UsageTracker.check failed")
         let extLoaderValid = try await ExternalPluginLoader.check()
         try require(extLoaderValid, "ExternalPluginLoader.check failed")
         let pluginUpdaterValid = try await PluginUpdater.check()
@@ -134,6 +135,7 @@ enum CompanionHostChecks {
         let host = CompanionHost(registrations: [tracked, boat], defaults: defaults, presentsOnScreen: false,
                                  fetchCatalog: { try await Task.sleep(for: .milliseconds(75)); return catalog })
         let extensions = host.extensions
+        try require(host.appearance.pet?.mergedContextMenuItems().map(\.title) == ["打开设置…"], "Cat right-click must only contain 打开设置…")
         try require(extensions.installedEntries.isEmpty && host.availableArtwork.map(\.id) == ["cat"])
         try require(host.statusMenu.minimumWidth >= 200 && host.statusMenu.items.filter { !$0.isSeparatorItem }.map(\.title) == ["设置…", "退出 Mokuku"])
         extensions.install(posture.id)
@@ -263,13 +265,16 @@ enum CompanionHostChecks {
             let folder = URL(fileURLWithPath: path, isDirectory: true)
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
             offlineHost.extensions.installAndEnable("window-workspace")
+            offlineHost.extensions.installAndEnable("clipboard-history")
             offlineHost.showSettings()
             if let win = offlineHost.settingsWindow {
                 for (page, name, size) in [
                     (CompanionHost.SettingsPage.companion, "mokuku-companion", NSSize(width: 780, height: 640)),
-                    (.extensions, "mokuku-extensions", NSSize(width: 780, height: 820)),
-                    (.configuration("chronicle"), "mokuku-chronicle", NSSize(width: 780, height: 1020)),
-                    (.configuration("window-workspace"), "mokuku-window-workspace", NSSize(width: 780, height: 920))
+                    (.extensions, "mokuku-extensions", NSSize(width: 780, height: 780)),
+                    (.configuration("window-workspace"), "mokuku-window-workspace", NSSize(width: 780, height: 920)),
+                    (.configuration("clipboard-history"), "mokuku-clipboard", NSSize(width: 780, height: 560)),
+                    (.configuration("chronicle"), "mokuku-chronicle", NSSize(width: 780, height: 760)),
+                    (.configuration("thread"), "mokuku-thread", NSSize(width: 780, height: 900))
                 ] {
                     win.setContentSize(size)
                     offlineHost.settingsPage = page
@@ -400,7 +405,7 @@ enum CompanionHostChecks {
         thread.trafficMode = .off
         thread.start()
         try require(presence.brainConnected, "Starting MokukuThread must connect brain to CompanionPresenceHub")
-        try require(!pet.mergedContextMenuItems().isEmpty)
+        try require(pet.mergedContextMenuItems().isEmpty, "MokukuThread must not pollute cat right-click menu")
         try require(!thread.statusSubmenu.items.isEmpty)
         try require(thread.phase == .folded && !thread.isOrbitVisible)
 

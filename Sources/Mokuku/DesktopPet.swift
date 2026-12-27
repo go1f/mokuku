@@ -14,6 +14,7 @@ struct PetMenuPresentation: Equatable {
     var onDismiss: () -> Void = {}
     var onOpenMonitor: () -> Void = {}
     var onVisibilityChanged: () -> Void = {}
+    var onInteractionTracked: ((String, String) -> Void)?
     var onReminderChanged: ([String]) -> Void = { _ in }
     var onHUDInterrupted: () -> Void {
         get { hudInterruptedObservers["legacy"] ?? {} }
@@ -108,11 +109,21 @@ struct PetMenuPresentation: Equatable {
         catView = CatCompanionView(frame:NSRect(origin:.zero,size:cat.frame.size))
         catView.onClick = { [weak self] in
             guard let self else { return }
-            if self.hoverPeeking || self.peekReturning { self.pinHoverPeek() }
-            else if self.behavior.edge != nil { self.unfold() }
-            else { self.onDismiss() }
+            if self.hoverPeeking || self.peekReturning {
+                self.onInteractionTracked?("cat.click.unfold", "companion")
+                self.pinHoverPeek()
+            } else if self.behavior.edge != nil {
+                self.onInteractionTracked?("cat.click.unfold", "companion")
+                self.unfold()
+            } else {
+                self.onInteractionTracked?("cat.click.dismiss", "companion")
+                self.onDismiss()
+            }
         }
-        catView.onDoubleClick = { [weak self] in self?.onOpenMonitor() }
+        catView.onDoubleClick = { [weak self] in
+            self?.onInteractionTracked?("cat.double_click", "companion")
+            self?.onOpenMonitor()
+        }
         catView.onPress = { [weak self] point in self?.capturePress(at:point) }
         catView.onMove = { [weak self] point, finished in self?.move(point,finished:finished) }
         if allowsHiding { catView.onHide = { [weak self] in self?.hideByUser() } }
@@ -519,6 +530,7 @@ struct PetMenuPresentation: Equatable {
         defaults.set(behavior.edge?.rawValue,forKey:"desktopPet.edge")
     }
     private func fold(_ side: PetEdge,screen: NSScreen) {
+        onInteractionTracked?("cat.drag.fold", "companion")
         expandedFrame = PetPlacement.clamp(cat.frame,to:screen.visibleFrame.insetBy(dx:8,dy:8))
         behavior.fold(side,using:&rng); clearBubbleWindows()
         catView.cancelPendingClick()
@@ -746,6 +758,7 @@ struct PetMenuPresentation: Equatable {
     }
     private func beginHoverPeek() {
         guard let side = behavior.edge, let anchor = foldedAnchor, let screen = screenForCat() else { return }
+        onInteractionTracked?("cat.hover.peek", "companion")
         if peekReturning {
             peekGeneration += 1; peekReturning = false; hoverPeeking = true; peekLeaveAt = nil
             catView.resumeRetreat(); updateRotation(); ensureTimer(); publishState(); return

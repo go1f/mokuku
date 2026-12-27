@@ -51,6 +51,31 @@ enum ChronicleCLI {
             case "export":
                 output = await store.export(days: days, format: format)
 
+            case "usage":
+                let cumulative = UsageTracker.loadCounts()
+                let recentEvents = await store.timeline(domain: "ui_usage", limit: max(100, min(2000, limit)))
+                let cutoff = Date().timeIntervalSince1970 - Double(max(1, days)) * 86_400.0
+                var recentCounts: [String: Int] = [:]
+                for row in recentEvents where row.ts >= cutoff {
+                    recentCounts[row.kind, default: 0] += 1
+                }
+                struct RecentItem: Encodable { let action: String; let count: Int }
+                struct UsageReport: Encodable {
+                    let days: Int
+                    let totalCumulative: Int
+                    let cumulative: [UsageTracker.Entry]
+                    let recentByAction: [RecentItem]
+                }
+                let report = UsageReport(
+                    days: days,
+                    totalCumulative: cumulative.reduce(0) { $0 + $1.count },
+                    cumulative: cumulative,
+                    recentByAction: recentCounts
+                        .map { RecentItem(action: $0.key, count: $0.value) }
+                        .sorted { $0.count != $1.count ? $0.count > $1.count : $0.action < $1.action }
+                )
+                output = (try? encoder.encode(report)).flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
+
             default:
                 output = "Unknown command: \(command). Run 'mokuku-chronicle help'."
                 exitCode = 1
@@ -92,10 +117,11 @@ enum ChronicleCLI {
 
         Commands:
           stats [--days N] [--db PATH] [--json]
-          timeline [--date YYYY-MM-DD] [--domain body|attention|input|lifecycle|custom] [--limit N] [--db PATH] [--json]
+          timeline [--date YYYY-MM-DD] [--domain body|attention|input|lifecycle|ui_usage|custom] [--limit N] [--db PATH] [--json]
           query <text> [--days N] [--limit N] [--db PATH] [--json]
           keyframes [--date YYYY-MM-DD] [--limit N] [--db PATH] [--json]
           export [--days N] [--format jsonl|markdown] [--db PATH]
+          usage [--days N] [--db PATH] [--json]
           help
         """)
     }

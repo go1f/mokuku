@@ -12,6 +12,7 @@ final class HostServices {
     let input: InputSensorService
     let hotkeys: GlobalHotkeyCenter
     let chronicleBus: ChronicleBus
+    let usage: UsageTracker
     private var registry: [ObjectIdentifier: AnyObject] = [:]
 
     init(
@@ -24,7 +25,8 @@ final class HostServices {
         clipboard: ClipboardSensorService? = nil,
         input: InputSensorService? = nil,
         hotkeys: GlobalHotkeyCenter? = nil,
-        chronicleBus: ChronicleBus? = nil
+        chronicleBus: ChronicleBus? = nil,
+        usage: UsageTracker? = nil
     ) {
         self.presence = presence ?? CompanionPresenceHub(defaults: defaults)
         self.lifecycle = lifecycle ?? SystemLifecycleService(observeSystem: observeSystem)
@@ -33,7 +35,9 @@ final class HostServices {
         self.clipboard = clipboard ?? ClipboardSensorService()
         self.input = input ?? InputSensorService()
         self.hotkeys = hotkeys ?? GlobalHotkeyCenter.shared
-        self.chronicleBus = chronicleBus ?? ChronicleBus()
+        let bus = chronicleBus ?? ChronicleBus()
+        self.chronicleBus = bus
+        self.usage = usage ?? UsageTracker(chronicleBus: bus)
     }
 
     func registerService<T: AnyObject>(_ service: T) {
@@ -45,6 +49,7 @@ final class HostServices {
     }
 
     func shutdown() {
+        usage.shutdown()
         input.shutdown()
         clipboard.shutdown()
         workspace.shutdown()

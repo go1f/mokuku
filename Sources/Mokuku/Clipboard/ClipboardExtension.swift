@@ -27,7 +27,7 @@ final class ClipboardExtension: NSObject {
         ExtensionRegistration(
             id: id,
             title: title,
-            detail: "极简本地剪贴板历史，支持文本、图片与文件快速搜索与一键粘贴。",
+            detail: "本机剪贴板历史，文本、图片和文件随时找回。",
             symbol: "doc.on.clipboard",
             builtIn: true
         ) { context in
@@ -38,6 +38,7 @@ final class ClipboardExtension: NSObject {
                 clipboardService: context.clipboard,
                 hotkeys: context.hotkeys,
                 chronicleBus: context.chronicleBus,
+                usage: context.usage,
                 openSettings: context.openSettings
             )
             ext.start()
@@ -50,6 +51,7 @@ final class ClipboardExtension: NSObject {
     }
 
     private let hotkeys: GlobalHotkeyCenter
+    private weak var usageTracker: UsageTracker?
 
     init(
         defaults: UserDefaults = .standard,
@@ -57,17 +59,19 @@ final class ClipboardExtension: NSObject {
         clipboardService: ClipboardSensorService? = nil,
         hotkeys: GlobalHotkeyCenter? = nil,
         chronicleBus: ChronicleBus? = nil,
+        usage: UsageTracker? = nil,
         openSettings: @escaping () -> Void
     ) {
         self.settings = ClipboardSettings(defaults: defaults)
         self.hotkeys = hotkeys ?? GlobalHotkeyCenter.shared
+        self.usageTracker = usage
         self.monitor = ClipboardMonitor(
             settings: settings,
             storageDirectory: storageDirectory,
             clipboardService: clipboardService ?? ClipboardSensorService(),
             chronicleBus: chronicleBus
         )
-        self.panelController = ClipboardPanelController(monitor: monitor, settings: settings)
+        self.panelController = ClipboardPanelController(monitor: monitor, settings: settings, usage: usage)
         self.openSettingsAction = openSettings
         super.init()
         settings.onDidChange = { [weak self] in
@@ -91,6 +95,7 @@ final class ClipboardExtension: NSObject {
         hotkeys.unregisterAll(owner: Self.id)
         guard !Self.disableSystemHooksForTesting, let spec = settings.hotkey else { return }
         hotkeys.register(owner: Self.id, id: "clipboard.open", label: "打开剪贴板历史", spec: spec) { [weak self] in
+            self?.usageTracker?.track("clipboard.hotkey_toggle", surface: "hotkey")
             self?.panelController.toggle()
         }
     }
@@ -115,6 +120,7 @@ final class ClipboardExtension: NSObject {
     }
 
     @objc private func openHistory() {
+        usageTracker?.track("clipboard.menu_open", surface: "menu")
         panelController.show()
     }
 
