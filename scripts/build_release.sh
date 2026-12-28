@@ -32,7 +32,6 @@ cp App/Python-LICENSE.txt "$release_app/Contents/Resources/ThirdPartyLicenses/Py
 zsh scripts/sign_app.sh "$release_app"
 "$release_app/Contents/MacOS/Mokuku" --bridge-check
 version="$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' App/Info.plist)"
-archive="release/Mokuku-${version}-macOS-arm64.zip"
-ditto -c -k --sequesterRsrc --keepParent "$release_app" "$archive"
-(cd release && shasum -a 256 "$(basename "$archive")") > "${archive}.sha256"
+zsh scripts/create_dmg.sh
+archive="release/Mokuku-${version}-macOS-arm64.dmg"
 printf 'Portable app: %s\nArchive: %s\n' "$release_app" "$archive"

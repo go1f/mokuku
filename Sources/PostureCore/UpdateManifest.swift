@@ -24,12 +24,13 @@ public struct UpdateManifest: Codable, Equatable {
               try Curve25519.Signing.PublicKey(rawRepresentation: publicKey).isValidSignature(signature, for: payload)
         else { throw UpdateFailure.invalidSignature }
         let item = try JSONDecoder().decode(Self.self, from: payload)
+        let prefix = "https://github.com/go1f/mokuku/releases/download/v\(item.version)/Mokuku-\(item.version)-macOS-arm64."
         guard item.schema == 1, item.build > 0, item.architecture == "arm64",
               item.version.range(of: #"^\d+\.\d+\.\d+$"#, options: .regularExpression) != nil,
               item.minimumOS.range(of: #"^\d+\.\d+(\.\d+)?$"#, options: .regularExpression) != nil,
               item.sha256.range(of: #"^[a-f0-9]{64}$"#, options: .regularExpression) != nil,
               item.size > 0, item.size <= 400_000_000, item.notes.count <= 20_000,
-              item.url == "https://github.com/go1f/mokuku/releases/download/v\(item.version)/Mokuku-\(item.version)-macOS-arm64.zip"
+              (item.url == prefix + "dmg" || item.url == prefix + "zip")
         else { throw UpdateFailure.invalidManifest }
         return item
     }

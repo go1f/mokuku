@@ -13,7 +13,7 @@ import PostureCore
             let destination = root.appendingPathComponent("Mokuku.app")
             try FileManager.default.copyItem(at: Bundle.main.bundleURL, to: destination)
             _ = try AppUpdater.prepare(file: URL(fileURLWithPath: archive), item: item, destination: destination)
-            print("{\"passed\":true,\"checks\":[\"Ed25519 manifest\",\"archive size and SHA256\",\"zip paths\",\"application certificate and build\"],\"build\":\(item.build)}")
+            print("{\"passed\":true,\"checks\":[\"Ed25519 manifest\",\"archive size and SHA256\",\"package structure\",\"application certificate and build\"],\"build\":\(item.build)}")
             exit(0)
         } catch { fputs("Update validation failed: \(error.localizedDescription)\n", stderr); exit(1) }
     }

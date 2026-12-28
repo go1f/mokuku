@@ -4,7 +4,7 @@ import PostureCore
 
 struct UpdateChecks {
     let key = Curve25519.Signing.PrivateKey()
-    func item(url: String = "https://github.com/go1f/mokuku/releases/download/v0.7.0/Mokuku-0.7.0-macOS-arm64.zip", build: Int = 12, size: Int64 = 100) -> UpdateManifest {
+    func item(url: String = "https://github.com/go1f/mokuku/releases/download/v0.7.0/Mokuku-0.7.0-macOS-arm64.dmg", build: Int = 12, size: Int64 = 100) -> UpdateManifest {
         UpdateManifest(version: "0.7.0", build: build, url: url, size: size, sha256: String(repeating: "a", count: 64), notes: "更新测试")
     }
     func signed(_ value: UpdateManifest) throws -> Data {
@@ -14,6 +14,8 @@ struct UpdateChecks {
     func validSignature() throws {
         let value = item(); let result = try UpdateManifest.verified(signed(value), publicKey: key.publicKey.rawRepresentation)
         expectEqual(result, value)
+        let legacyZip = item(url: "https://github.com/go1f/mokuku/releases/download/v0.7.0/Mokuku-0.7.0-macOS-arm64.zip")
+        expectEqual(try UpdateManifest.verified(signed(legacyZip), publicKey: key.publicKey.rawRepresentation), legacyZip)
         expectTrue(result.supports(os: .init(majorVersion: 27, minorVersion: 0, patchVersion: 0)))
         expectFalse(result.supports(os: .init(majorVersion: 13, minorVersion: 6, patchVersion: 0)))
     }
@@ -24,7 +26,7 @@ struct UpdateChecks {
         expectThrowsError(try UpdateManifest.verified(signed(item()), publicKey: Curve25519.Signing.PrivateKey().publicKey.rawRepresentation)) { _ in }
     }
     func constraints() throws {
-        for invalid in [item(url: "http://github.com/file.zip"), item(url: "https://github.com/other/repo/file.zip"), item(url: "https://github.com/go1f/mokuku-evil/releases/download/v0.7.0/Mokuku-0.7.0-macOS-arm64.zip"), item(url: "https://github.com/go1f/mokuku/releases/download/v0.7.1/Mokuku-0.7.0-macOS-arm64.zip"), item(build: 0), item(size: 400_000_001)] {
+        for invalid in [item(url: "http://github.com/file.dmg"), item(url: "https://github.com/other/repo/file.dmg"), item(url: "https://github.com/go1f/mokuku-evil/releases/download/v0.7.0/Mokuku-0.7.0-macOS-arm64.dmg"), item(url: "https://github.com/go1f/mokuku/releases/download/v0.7.1/Mokuku-0.7.0-macOS-arm64.dmg"), item(url: "https://github.com/go1f/mokuku/releases/download/v0.7.0/Mokuku-0.7.0-macOS-arm64.tar.gz"), item(build: 0), item(size: 400_000_001)] {
             expectThrowsError(try UpdateManifest.verified(signed(invalid), publicKey: key.publicKey.rawRepresentation)) { _ in }
         }
         expectThrowsError(try UpdateManifest.verified(Data(repeating: 0, count: 100_001), publicKey: key.publicKey.rawRepresentation)) { _ in }

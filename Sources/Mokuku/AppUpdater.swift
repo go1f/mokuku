@@ -197,17 +197,42 @@ final class AppUpdater: NSObject, ObservableObject {
         var hash = SHA256(); var bytes: Int64 = 0
         while let data = try handle.read(upToCount: 1_048_576), !data.isEmpty { hash.update(data: data); bytes += Int64(data.count) }
         guard bytes == item.size, hash.finalize().map({ String(format: "%02x", $0) }).joined() == item.sha256 else { throw UpdateFailure.invalidArchive }
-        let entries = try UpdateInstallation.command("/usr/bin/zipinfo", ["-1", file.path]).split(separator: "\n")
-        guard !entries.isEmpty, entries.allSatisfy({ entry in
-            let path = String(entry)
-            return (path.hasPrefix("Mokuku.app/") || path.hasPrefix("__MACOSX/")) && !path.hasPrefix("/") && !path.split(separator: "/").contains("..")
-        }) else { throw UpdateFailure.invalidArchive }
+        let isDMG = file.pathExtension.lowercased() == "dmg" || item.url.lowercased().hasSuffix(".dmg")
         let workspace = destination.deletingLastPathComponent().appendingPathComponent(".mokuku-update-\(UUID().uuidString)")
         try fm.createDirectory(at: workspace, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         var success = false; defer { if !success { try? fm.removeItem(at: workspace) } }
         let extracted = workspace.appendingPathComponent("extracted")
         try fm.createDirectory(at: extracted, withIntermediateDirectories: false)
-        _ = try UpdateInstallation.command("/usr/bin/ditto", ["-x", "-k", file.path, extracted.path])
+        if isDMG {
+            let mountPoint = workspace.appendingPathComponent("mount")
+            try fm.createDirectory(at: mountPoint, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+            _ = try UpdateInstallation.command("/usr/bin/hdiutil", [
+                "attach", "-nobrowse", "-readonly", "-noverify", "-noautoopen",
+                "-mountpoint", mountPoint.path, file.path
+            ])
+            var detached = false
+            defer {
+                if !detached {
+                    _ = try? UpdateInstallation.command("/usr/bin/hdiutil", ["detach", "-force", mountPoint.path])
+                }
+            }
+            let mountedApp = mountPoint.appendingPathComponent("Mokuku.app")
+            let attrs = try mountedApp.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+            guard attrs.isDirectory == true, attrs.isSymbolicLink != true else {
+                throw UpdateFailure.invalidArchive
+            }
+            _ = try UpdateInstallation.command("/usr/bin/ditto", [mountedApp.path, extracted.appendingPathComponent("Mokuku.app").path])
+            _ = try? UpdateInstallation.command("/usr/bin/hdiutil", ["detach", "-force", mountPoint.path])
+            detached = true
+            try? fm.removeItem(at: mountPoint)
+        } else {
+            let entries = try UpdateInstallation.command("/usr/bin/zipinfo", ["-1", file.path]).split(separator: "\n")
+            guard !entries.isEmpty, entries.allSatisfy({ entry in
+                let path = String(entry)
+                return (path.hasPrefix("Mokuku.app/") || path.hasPrefix("__MACOSX/")) && !path.hasPrefix("/") && !path.split(separator: "/").contains("..")
+            }) else { throw UpdateFailure.invalidArchive }
+            _ = try UpdateInstallation.command("/usr/bin/ditto", ["-x", "-k", file.path, extracted.path])
+        }
         // Framework symlinks may resolve within the app; reject links outside the extraction root.
         let root = extracted.path + "/"
         if let enumerator = fm.enumerator(at: extracted, includingPropertiesForKeys: [.isSymbolicLinkKey]) {

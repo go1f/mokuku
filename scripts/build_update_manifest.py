@@ -5,7 +5,7 @@ from pathlib import Path
 root=Path(__file__).resolve().parent.parent
 info=plistlib.loads((root/'App/Info.plist').read_bytes())
 version=info['CFBundleShortVersionString']
-archive=root/f'release/Mokuku-{version}-macOS-arm64.zip'
+archive=root/f'release/Mokuku-{version}-macOS-arm64.dmg'
 work=root/'.local/native-update'
 work.mkdir(parents=True,exist_ok=True)
 digest=hashlib.sha256()

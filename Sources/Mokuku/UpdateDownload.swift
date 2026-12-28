@@ -42,7 +42,8 @@ final class UpdateDownload: NSObject, URLSessionDownloadDelegate, @unchecked Sen
     }
     func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
         // URLSession removes its temporary file as soon as this delegate method returns.
-        let file = FileManager.default.temporaryDirectory.appendingPathComponent("mokuku-download-\(UUID()).zip")
+        let ext = downloadTask.originalRequest?.url?.pathExtension.lowercased() == "zip" ? "zip" : "dmg"
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("mokuku-download-\(UUID()).\(ext)")
         do {
             try FileManager.default.moveItem(at: location, to: file)
             lock.lock(); savedFile = file; lock.unlock()

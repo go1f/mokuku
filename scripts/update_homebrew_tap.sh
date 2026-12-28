@@ -4,7 +4,7 @@ set -euo pipefail
 project_root="$(cd "$(dirname "$0")/.." && pwd)"
 tap_dir="${1:-$(brew --repository go1f/tap)}"
 version="$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$project_root/App/Info.plist")"
-sha_file="$project_root/release/Mokuku-${version}-macOS-arm64.zip.sha256"
+sha_file="$project_root/release/Mokuku-${version}-macOS-arm64.dmg.sha256"
 
 if [[ ! -f "$sha_file" ]]; then
   printf 'Missing sha256 file: %s\n' "$sha_file" >&2
@@ -23,7 +23,7 @@ cask "mokuku" do
   version "${version}"
   sha256 "${sha256}"
 
-  url "https://github.com/go1f/mokuku/releases/download/v#{version}/Mokuku-#{version}-macOS-arm64.zip"
+  url "https://github.com/go1f/mokuku/releases/download/v#{version}/Mokuku-#{version}-macOS-arm64.dmg"
   name "Mokuku"
   desc "Hand-drawn macOS desktop companion for posture awareness and task thread recall"
   homepage "https://github.com/go1f/mokuku"
