@@ -147,6 +147,45 @@ final class WindowAXController {
         activateApplicationReliably(app, targetWindow: nil)
     }
 
+    static func activateBrowserWindowReliably(bundleID: String, preferredTitle: String) {
+        let myPID = ProcessInfo.processInfo.processIdentifier
+        guard let app = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
+            .first(where: { !$0.isTerminated && $0.processIdentifier != myPID }) else {
+            return
+        }
+        var matchedWindow: AXUIElement?
+        if isAccessibilityTrusted {
+            let appEl = AXUIElementCreateApplication(app.processIdentifier)
+            AXUIElementSetMessagingTimeout(appEl, 0.2)
+            var rawWindows: CFTypeRef?
+            if AXUIElementCopyAttributeValue(appEl, kAXWindowsAttribute as CFString, &rawWindows) == .success,
+               let windows = rawWindows as? [AXUIElement] {
+                let needle = preferredTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+                func windowTitle(_ el: AXUIElement) -> String {
+                    var ref: CFTypeRef?
+                    guard AXUIElementCopyAttributeValue(el, kAXTitleAttribute as CFString, &ref) == .success else { return "" }
+                    return (ref as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                }
+                func isStandard(_ el: AXUIElement) -> Bool {
+                    var ref: CFTypeRef?
+                    let sub = (AXUIElementCopyAttributeValue(el, kAXSubroleAttribute as CFString, &ref) == .success ? ref as? String : nil) ?? ""
+                    return sub.isEmpty || sub == (kAXStandardWindowSubrole as String)
+                }
+                if !needle.isEmpty {
+                    matchedWindow = windows.first { windowTitle($0) == needle }
+                        ?? windows.first {
+                            let t = windowTitle($0)
+                            return !t.isEmpty && (t.contains(needle) || needle.contains(t))
+                        }
+                }
+                if matchedWindow == nil {
+                    matchedWindow = windows.first(where: isStandard)
+                }
+            }
+        }
+        activateApplicationReliably(app, targetWindow: matchedWindow)
+    }
+
     static func activateApplicationReliably(_ app: NSRunningApplication, targetWindow: AXUIElement? = nil) {
         guard !app.isTerminated else { return }
         app.unhide()

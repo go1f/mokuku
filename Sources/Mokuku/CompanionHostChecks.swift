@@ -35,18 +35,22 @@ enum CompanionHostChecks {
         let prevClipSensorHooks = ClipboardSensorService.disableSystemHooksForTesting
         let prevInputSensorHooks = InputSensorService.disableSystemHooksForTesting
         let prevClipDir = ClipboardExtension.testStorageDirectory
+        let prevUsageURL = UsageTracker.testStorageURL
         let tempClipDir = FileManager.default.temporaryDirectory.appendingPathComponent("mokuku-clip-check-" + UUID().uuidString, isDirectory: true)
+        let tempUsageURL = tempClipDir.appendingPathComponent("usage-counts.json")
         WindowWorkspaceExtension.disableSystemHooksForTesting = true
         ClipboardExtension.disableSystemHooksForTesting = true
         ClipboardSensorService.disableSystemHooksForTesting = true
         InputSensorService.disableSystemHooksForTesting = true
         ClipboardExtension.testStorageDirectory = tempClipDir
+        UsageTracker.testStorageURL = tempUsageURL
         defer {
             WindowWorkspaceExtension.disableSystemHooksForTesting = prevWindowHooks
             ClipboardExtension.disableSystemHooksForTesting = prevClipHooks
             ClipboardSensorService.disableSystemHooksForTesting = prevClipSensorHooks
             InputSensorService.disableSystemHooksForTesting = prevInputSensorHooks
             ClipboardExtension.testStorageDirectory = prevClipDir
+            UsageTracker.testStorageURL = prevUsageURL
             try? FileManager.default.removeItem(at: tempClipDir)
         }
         let valid = await WindowReader.check()
@@ -63,6 +67,21 @@ enum CompanionHostChecks {
         try require(ClipboardSensorService.check(), "ClipboardSensorService.check failed")
         try require(InputSensorService.check(), "InputSensorService.check failed")
         try require(UsageTracker.check(), "UsageTracker.check failed")
+        // 核验多浏览器标签页激活脚本：Chromium window id 为 text，且 > 30-bit 不可裸写整数
+        let chromeScript = BrowserTabBridge.activateTabScript(
+            for: .chrome,
+            windowID: 1614154925,
+            tabIndex: 2,
+            tabURL: "https://example.com/a\"b\\c"
+        )
+        try require(chromeScript.contains("set targetWID to \"1614154925\""), "Chrome script must quote window ID")
+        try require(chromeScript.contains("((id of w) as text) is targetWID"), "Chrome script must compare window ID as text")
+        try require(chromeScript.contains("set active tab index of matchedWin to chosenIdx"), "Chrome script must activate tab")
+        try require(chromeScript.contains("a\\\"b\\\\c"), "Chrome script must escape quotes and backslashes")
+        let edgeScript = BrowserTabBridge.activateTabScript(for: .edge, windowID: 534321489, tabIndex: 1, tabURL: "https://github.com/")
+        try require(edgeScript.contains("((id of w) as text) is targetWID") && edgeScript.contains("set minimized of matchedWin to false"), "Edge script must handle text id and unminimize")
+        let safariScript = BrowserTabBridge.activateTabScript(for: .safari, windowID: 42, tabIndex: 3, tabURL: "https://webkit.org/")
+        try require(safariScript.contains("set current tab of matchedWin to tab chosenIdx of matchedWin") && safariScript.contains("set miniaturized of matchedWin to false"), "Safari script must switch current tab and unminiaturize")
         let extLoaderValid = try await ExternalPluginLoader.check()
         try require(extLoaderValid, "ExternalPluginLoader.check failed")
         let pluginUpdaterValid = try await PluginUpdater.check()

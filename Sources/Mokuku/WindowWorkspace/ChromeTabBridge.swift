@@ -326,18 +326,52 @@ final class BrowserTabBridge: @unchecked Sendable {
         }
     }
 
-    func activateTab(browser: SupportedBrowser = .chrome, windowID: Int, tabIndex: Int) {
-        if WindowWorkspaceExtension.disableSystemHooksForTesting { return }
-        guard Self.isRunning(browser) else { return }
+    func activateTab(
+        browser: SupportedBrowser = .chrome,
+        windowID: Int,
+        tabIndex: Int,
+        tabURL: String = "",
+        tabTitle: String = "",
+        completion: (@Sendable (Bool) -> Void)? = nil
+    ) {
+        if WindowWorkspaceExtension.disableSystemHooksForTesting {
+            completion?(false)
+            return
+        }
+        guard Self.isRunning(browser) else {
+            completion?(false)
+            return
+        }
 
         queue.async {
-            let scriptSource = Self.activateTabScript(for: browser, windowID: windowID, tabIndex: tabIndex)
+            let scriptSource = Self.activateTabScript(
+                for: browser,
+                windowID: windowID,
+                tabIndex: tabIndex,
+                tabURL: tabURL
+            )
             var errorDict: NSDictionary?
-            NSAppleScript(source: scriptSource)?.executeAndReturnError(&errorDict)
+            let result = NSAppleScript(source: scriptSource)?.executeAndReturnError(&errorDict)
+            let reply = result?.stringValue ?? ""
+            let ok = errorDict == nil && reply.hasPrefix("OK|")
+            let matchedTitle = ok ? String(reply.dropFirst(3)).trimmingCharacters(in: .whitespacesAndNewlines) : ""
+            let preferredTitle = matchedTitle.isEmpty ? tabTitle : matchedTitle
             Task { @MainActor in
-                WindowAXController.activateApplicationReliably(bundleID: browser.bundleID)
+                WindowAXController.activateBrowserWindowReliably(
+                    bundleID: browser.bundleID,
+                    preferredTitle: preferredTitle
+                )
             }
+            completion?(ok)
         }
+    }
+
+    static func escapeAppleScriptString(_ raw: String) -> String {
+        raw
+            .replacingOccurrences(of: "\r", with: "")
+            .replacingOccurrences(of: "\n", with: "")
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
     }
 
     private func setStatus(_ status: BrowserAutomationStatus, for browser: SupportedBrowser, clearTabs: Bool) {
@@ -413,31 +447,162 @@ final class BrowserTabBridge: @unchecked Sendable {
         """
     }
 
-    private static func activateTabScript(for browser: SupportedBrowser, windowID: Int, tabIndex: Int) -> String {
+    static func activateTabScript(
+        for browser: SupportedBrowser,
+        windowID: Int,
+        tabIndex: Int,
+        tabURL: String = ""
+    ) -> String {
+        let escapedURL = escapeAppleScriptString(tabURL)
+        let safeIndex = max(1, tabIndex)
         if browser.isChromium {
             return """
+            set targetWID to "\(windowID)"
+            set targetIdx to \(safeIndex)
+            set targetURL to "\(escapedURL)"
             tell application "\(browser.appName)"
-                activate
+                set matchedWin to missing value
+                set chosenIdx to 0
                 repeat with w in windows
-                    if (id of w) is \(windowID) then
-                        set active tab index of w to \(tabIndex)
-                        set index of w to 1
+                    if ((id of w) as text) is targetWID then
+                        set matchedWin to w
+                        set tabCount to count of tabs of w
+                        if targetIdx ≥ 1 and targetIdx ≤ tabCount then
+                            if targetURL is "" then
+                                set chosenIdx to targetIdx
+                            else
+                                try
+                                    if ((URL of tab targetIdx of w) as text) is targetURL then
+                                        set chosenIdx to targetIdx
+                                    end if
+                                end try
+                            end if
+                        end if
+                        if chosenIdx is 0 and targetURL is not "" then
+                            set scanIdx to 0
+                            repeat with t in tabs of w
+                                set scanIdx to scanIdx + 1
+                                try
+                                    if ((URL of t) as text) is targetURL then
+                                        set chosenIdx to scanIdx
+                                        exit repeat
+                                    end if
+                                end try
+                            end repeat
+                        end if
+                        if chosenIdx is 0 and targetIdx ≥ 1 and targetIdx ≤ tabCount then
+                            set chosenIdx to targetIdx
+                        end if
                         exit repeat
                     end if
                 end repeat
+                if matchedWin is missing value and targetURL is not "" then
+                    repeat with w in windows
+                        set scanIdx to 0
+                        repeat with t in tabs of w
+                            set scanIdx to scanIdx + 1
+                            try
+                                if ((URL of t) as text) is targetURL then
+                                    set matchedWin to w
+                                    set chosenIdx to scanIdx
+                                    exit repeat
+                                end if
+                            end try
+                        end repeat
+                        if matchedWin is not missing value then exit repeat
+                    end repeat
+                end if
+                if matchedWin is missing value or chosenIdx is 0 then
+                    return "MISS"
+                end if
+                set active tab index of matchedWin to chosenIdx
+                try
+                    set minimized of matchedWin to false
+                end try
+                try
+                    set index of matchedWin to 1
+                end try
+                set matchedTitle to ""
+                try
+                    set matchedTitle to (name of matchedWin) as text
+                end try
+                activate
+                return "OK|" & matchedTitle
             end tell
             """
         }
         return """
+        set targetWID to "\(windowID)"
+        set targetIdx to \(safeIndex)
+        set targetURL to "\(escapedURL)"
         tell application "Safari"
-            activate
+            set matchedWin to missing value
+            set chosenIdx to 0
             repeat with w in windows
-                if (id of w) is \(windowID) then
-                    set current tab of w to tab \(tabIndex) of w
-                    set index of w to 1
+                if ((id of w) as text) is targetWID then
+                    set matchedWin to w
+                    set tabCount to count of tabs of w
+                    if targetIdx ≥ 1 and targetIdx ≤ tabCount then
+                        if targetURL is "" then
+                            set chosenIdx to targetIdx
+                        else
+                            try
+                                if ((URL of tab targetIdx of w) as text) is targetURL then
+                                    set chosenIdx to targetIdx
+                                end if
+                            end try
+                        end if
+                    end if
+                    if chosenIdx is 0 and targetURL is not "" then
+                        set scanIdx to 0
+                        repeat with t in tabs of w
+                            set scanIdx to scanIdx + 1
+                            try
+                                if ((URL of t) as text) is targetURL then
+                                    set chosenIdx to scanIdx
+                                    exit repeat
+                                end if
+                            end try
+                        end repeat
+                    end if
+                    if chosenIdx is 0 and targetIdx ≥ 1 and targetIdx ≤ tabCount then
+                        set chosenIdx to targetIdx
+                    end if
                     exit repeat
                 end if
             end repeat
+            if matchedWin is missing value and targetURL is not "" then
+                repeat with w in windows
+                    set scanIdx to 0
+                    repeat with t in tabs of w
+                        set scanIdx to scanIdx + 1
+                        try
+                            if ((URL of t) as text) is targetURL then
+                                set matchedWin to w
+                                set chosenIdx to scanIdx
+                                exit repeat
+                            end if
+                        end try
+                    end repeat
+                    if matchedWin is not missing value then exit repeat
+                end repeat
+            end if
+            if matchedWin is missing value or chosenIdx is 0 then
+                return "MISS"
+            end if
+            set current tab of matchedWin to tab chosenIdx of matchedWin
+            try
+                set miniaturized of matchedWin to false
+            end try
+            try
+                set index of matchedWin to 1
+            end try
+            set matchedTitle to ""
+            try
+                set matchedTitle to (name of matchedWin) as text
+            end try
+            activate
+            return "OK|" & matchedTitle
         end tell
         """
     }

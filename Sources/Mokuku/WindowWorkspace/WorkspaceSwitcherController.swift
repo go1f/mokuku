@@ -621,12 +621,33 @@ final class WorkspaceSwitcherController: ObservableObject {
                 appName: "切窗不迷路！",
                 title: title
             ))
-        case let .chromeTab(windowID, tabIndex, _, url, _, _, browser):
+        case let .chromeTab(windowID, tabIndex, title, url, _, _, browser):
             let key = "\(browser.rawValue):\(windowID):\(url)"
             mruTracker.recordChromeTabFocus(key: key, at: now)
             lastTrackedBrowserTabKeys[browser] = key
             lastCommittedKey = key
-            browserBridge.activateTab(browser: browser, windowID: windowID, tabIndex: tabIndex)
+            browserBridge.activateTab(
+                browser: browser,
+                windowID: windowID,
+                tabIndex: tabIndex,
+                tabURL: url,
+                tabTitle: title
+            ) { [weak self] _ in
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                    Task { @MainActor in
+                        guard let self, self.settings.isBrowserEnabled(browser) else { return }
+                        self.browserBridge.refresh(for: browser) { [weak self] _, activeKey, status in
+                            Task { @MainActor in
+                                guard let self else { return }
+                                self.browserStatuses[browser] = status
+                                if let activeKey {
+                                    self.lastTrackedBrowserTabKeys[browser] = activeKey
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             chronicleBus?.emit(ChronicleIncomingEvent(
                 domain: "attention",
                 kind: "switcher_jump",
