@@ -2,7 +2,7 @@ import AppKit
 import SwiftUI
 
 @MainActor
-final class SettingsWindowController {
+final class SettingsWindowController: NSObject, NSWindowDelegate {
     private(set) var window: NSWindow?
 
     func show<Content: View>(_ content: @autoclosure () -> Content, activate: Bool = true) {
@@ -14,6 +14,7 @@ final class SettingsWindowController {
             window.titlebarAppearsTransparent = true
             window.contentMinSize = NSSize(width: 620, height: 460)
             window.isReleasedWhenClosed = false
+            window.delegate = self
             let view = NSHostingView(rootView: content())
             view.sizingOptions = []
             window.contentView = view
@@ -24,6 +25,12 @@ final class SettingsWindowController {
             NSApp.activate(ignoringOtherApps: true)
             window?.makeKeyAndOrderFront(nil)
         }
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        guard let closing = notification.object as? NSWindow, closing === window else { return }
+        closing.contentView = nil
+        self.window = nil
     }
 
     func close() {
@@ -460,7 +467,7 @@ private struct CompanionStagePortrait: View {
         if reduceMotion {
             CompanionCatSprite(artwork: artwork, scale: 1.0, yOffset: 0)
         } else {
-            TimelineView(.animation(minimumInterval: 1.0 / 60.0)) { context in
+            TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { context in
                 let t = context.date.timeIntervalSinceReferenceDate
                 let mod = (t.truncatingRemainder(dividingBy: 5.0) + 5.0).truncatingRemainder(dividingBy: 5.0)
                 let breath = 0.5 - 0.5 * cos((mod / 5.0) * 2.0 * .pi)

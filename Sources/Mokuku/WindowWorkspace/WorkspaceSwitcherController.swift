@@ -16,6 +16,8 @@ enum SwitcherModifier: Sendable {
 }
 
 /// 拦截 `⌘+Tab` / `⌥+Tab` 的底层 CGEventTap：
+/// - 运行在独立 `.userInteractive` 后台 `Thread` + `CFRunLoop` 中，彻底与主线程解耦，绝不拖慢全系统键盘与输入法；
+/// - 回调内纯 CoreGraphics + 锁操作（< 0.05ms），不碰 AppKit；
 /// - 同步追踪每次按键代次（`generation`）的修饰键松开状态，确保「无脑轻按一次」在主线程切窗时零延迟、零面板闪烁秒切；
 /// - 仅在开启速切器且已授辅助功能权限时启用。
 final class OptionTabEventTap: @unchecked Sendable {
@@ -24,8 +26,11 @@ final class OptionTabEventTap: @unchecked Sendable {
     var onNavigationKey: ((UInt16, Bool) -> Bool)? // (keyCode, isShift) -> 是否消费
     var onTypeToSearch: ((String) -> Void)?
 
+    private let tapLifecycleLock = NSLock()
     private var eventTap: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
+    private var tapRunLoop: CFRunLoop?
+    private var tapThread: Thread?
     private let stateLock = NSLock()
     private var _isSuspended = false
     private var _isPanelOpen = false
@@ -35,6 +40,10 @@ final class OptionTabEventTap: @unchecked Sendable {
     private var _activeModifier: SwitcherModifier = .command
     private var _generation: UInt64 = 0
     private var _releasedGenerations: Set<UInt64> = []
+
+    deinit {
+        stop()
+    }
 
     func setSuspended(_ suspended: Bool) {
         stateLock.lock()
@@ -68,7 +77,9 @@ final class OptionTabEventTap: @unchecked Sendable {
     }
 
     var isRunning: Bool {
-        eventTap != nil
+        tapLifecycleLock.lock()
+        defer { tapLifecycleLock.unlock() }
+        return eventTap != nil
     }
 
     @discardableResult
@@ -77,39 +88,99 @@ final class OptionTabEventTap: @unchecked Sendable {
         guard !WindowWorkspaceExtension.disableSystemHooksForTesting, AXIsProcessTrusted() else {
             return false
         }
-        let mask: CGEventMask = (1 << CGEventType.keyDown.rawValue) | (1 << CGEventType.flagsChanged.rawValue)
-        let refcon = UnsafeMutableRawPointer(Unmanaged.passUnretained(self).toOpaque())
-        guard let tap = CGEvent.tapCreate(
-            tap: .cgSessionEventTap,
-            place: .headInsertEventTap,
-            options: .defaultTap,
-            eventsOfInterest: mask,
-            callback: { _, type, cgEvent, refcon in
-                guard let refcon else { return Unmanaged.passUnretained(cgEvent) }
-                let mgr = Unmanaged<OptionTabEventTap>.fromOpaque(refcon).takeUnretainedValue()
-                return mgr.handle(type: type, event: cgEvent)
-            },
-            userInfo: refcon
-        ) else {
-            return false
+        final class StartBox: @unchecked Sendable { var started = false }
+        let box = StartBox()
+        let semaphore = DispatchSemaphore(value: 0)
+        let thread = Thread { [weak self] in
+            guard let self else {
+                semaphore.signal()
+                return
+            }
+            let mask: CGEventMask = (1 << CGEventType.keyDown.rawValue) | (1 << CGEventType.flagsChanged.rawValue)
+            let refcon = UnsafeMutableRawPointer(Unmanaged.passUnretained(self).toOpaque())
+            guard let tap = CGEvent.tapCreate(
+                tap: .cgSessionEventTap,
+                place: .headInsertEventTap,
+                options: .defaultTap,
+                eventsOfInterest: mask,
+                callback: { _, type, cgEvent, refcon in
+                    guard let refcon else { return Unmanaged.passUnretained(cgEvent) }
+                    let mgr = Unmanaged<OptionTabEventTap>.fromOpaque(refcon).takeUnretainedValue()
+                    return mgr.handle(type: type, event: cgEvent)
+                },
+                userInfo: refcon
+            ) else {
+                semaphore.signal()
+                return
+            }
+            let rl = CFRunLoopGetCurrent()
+            let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
+            self.tapLifecycleLock.lock()
+            self.eventTap = tap
+            self.runLoopSource = source
+            self.tapRunLoop = rl
+            self.tapLifecycleLock.unlock()
+
+            CFRunLoopAddSource(rl, source, .commonModes)
+            CGEvent.tapEnable(tap: tap, enable: true)
+            box.started = true
+            semaphore.signal()
+
+            CFRunLoopRun()
+
+            self.tapLifecycleLock.lock()
+            let matchesCurrent = (self.eventTap === tap)
+            if matchesCurrent {
+                self.eventTap = nil
+                self.runLoopSource = nil
+                self.tapRunLoop = nil
+                self.tapThread = nil
+            }
+            self.tapLifecycleLock.unlock()
+            if let source, let rl {
+                CFRunLoopRemoveSource(rl, source, .commonModes)
+            }
+            CGEvent.tapEnable(tap: tap, enable: false)
+            CFMachPortInvalidate(tap)
         }
-        eventTap = tap
-        let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
-        runLoopSource = source
-        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
-        CGEvent.tapEnable(tap: tap, enable: true)
-        return true
+        thread.name = "com.kojyufu.mokuku.switcher-tap"
+        thread.qualityOfService = .userInteractive
+        tapLifecycleLock.lock()
+        tapThread = thread
+        tapLifecycleLock.unlock()
+        thread.start()
+        _ = semaphore.wait(timeout: .now() + 1.0)
+        if !box.started {
+            tapLifecycleLock.lock()
+            if tapThread === thread { tapThread = nil }
+            tapLifecycleLock.unlock()
+        }
+        return box.started
     }
 
     func stop() {
-        if let tap = eventTap {
-            CGEvent.tapEnable(tap: tap, enable: false)
-        }
-        if let src = runLoopSource {
-            CFRunLoopRemoveSource(CFRunLoopGetMain(), src, .commonModes)
-        }
+        tapLifecycleLock.lock()
+        let tap = eventTap
+        let src = runLoopSource
+        let rl = tapRunLoop
         eventTap = nil
         runLoopSource = nil
+        tapRunLoop = nil
+        tapThread = nil
+        tapLifecycleLock.unlock()
+
+        if let tap {
+            CGEvent.tapEnable(tap: tap, enable: false)
+        }
+        if let src, let rl {
+            CFRunLoopRemoveSource(rl, src, .commonModes)
+        }
+        if let tap {
+            CFMachPortInvalidate(tap)
+        }
+        if let rl {
+            CFRunLoopStop(rl)
+        }
         stateLock.lock()
         _holdSessionActive = false
         stateLock.unlock()
@@ -134,7 +205,10 @@ final class OptionTabEventTap: @unchecked Sendable {
 
     private func handle(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-            if let tap = eventTap {
+            tapLifecycleLock.lock()
+            let tap = eventTap
+            tapLifecycleLock.unlock()
+            if let tap {
                 CGEvent.tapEnable(tap: tap, enable: true)
             }
             return Unmanaged.passUnretained(event)
@@ -203,13 +277,19 @@ final class OptionTabEventTap: @unchecked Sendable {
                 }
                 return nil
             }
-            if !hasCommandOrControl, let ns = NSEvent(cgEvent: event),
-               let chars = ns.charactersIgnoringModifiers, !chars.isEmpty,
-               chars.rangeOfCharacter(from: .alphanumerics) != nil {
-                DispatchQueue.main.async { [weak self] in
-                    self?.onTypeToSearch?(chars)
+            if !hasCommandOrControl {
+                var length = 0
+                var buf = [UniChar](repeating: 0, count: 8)
+                event.keyboardGetUnicodeString(maxStringLength: 8, actualStringLength: &length, unicodeString: &buf)
+                if length > 0 {
+                    let chars = String(utf16CodeUnits: buf, count: length)
+                    if chars.rangeOfCharacter(from: .alphanumerics) != nil {
+                        DispatchQueue.main.async { [weak self] in
+                            self?.onTypeToSearch?(chars)
+                        }
+                        return nil
+                    }
                 }
-                return nil
             }
         }
 
@@ -272,6 +352,7 @@ final class WorkspaceSwitcherController: ObservableObject {
     private var cachedAXByID: [String: AXUIElement] = [:]
     private var windowScanInFlight = false
     private var pendingWindowScan = false
+    private var focusSampleInFlight = false
     private var lastTrackedWindowKey: String?
     private var lastTrackedWindowPID: pid_t = 0
     private var lastTrackedBrowserTabKeys: [SupportedBrowser: String] = [:]
@@ -351,7 +432,7 @@ final class WorkspaceSwitcherController: ObservableObject {
             self?.handleWorkspaceObservation(obs)
         }
 
-        pollTimer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
+        pollTimer = Timer.scheduledTimer(withTimeInterval: 5.0, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 self?.sampleCurrentFocus()
                 self?.scheduleWindowSnapshotRefresh(debounceSeconds: 0)
@@ -657,9 +738,26 @@ final class WorkspaceSwitcherController: ObservableObject {
             let key = "\(browser.rawValue):\(windowID):\(url)"
             let optimistic = !WindowWorkspaceExtension.disableSystemHooksForTesting
             if optimistic {
+                let needle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+                let candidates = cachedWindows.filter { $0.bundleID == browser.bundleID && !$0.isChromeTab }
+                let matchedCachedAX: AXUIElement? = {
+                    if !needle.isEmpty,
+                       let exact = candidates.first(where: { $0.title.trimmingCharacters(in: .whitespacesAndNewlines) == needle }) {
+                        return cachedAXByID[exact.id]
+                    }
+                    if !needle.isEmpty,
+                       let partial = candidates.first(where: {
+                           let t = $0.title.trimmingCharacters(in: .whitespacesAndNewlines)
+                           return !t.isEmpty && (t.contains(needle) || needle.contains(t))
+                       }) {
+                        return cachedAXByID[partial.id]
+                    }
+                    return candidates.first.flatMap { cachedAXByID[$0.id] }
+                }()
                 WindowAXController.activateBrowserWindowReliably(
                     bundleID: browser.bundleID,
-                    preferredTitle: title
+                    preferredTitle: title,
+                    cachedElement: matchedCachedAX
                 )
             }
             if !browserBridge.isLikelyAlreadyActive(browser: browser, windowID: windowID, tabKey: key) {
@@ -859,11 +957,25 @@ final class WorkspaceSwitcherController: ObservableObject {
         let now = Date().timeIntervalSinceReferenceDate
         // 避免刚提交切窗的 150ms 过渡期内，尚未退出的旧前窗把 MRU 分数反向写回更高值
         let withinCommitGrace = (now - lastCommitAt) < 0.15
-        if let winKey = axController.currentFocusedWindowKey(), winKey != lastTrackedWindowKey {
-            if !withinCommitGrace || winKey == lastCommittedKey {
-                lastTrackedWindowKey = winKey
-                lastTrackedWindowPID = front.processIdentifier
-                mruTracker.recordWindowFocus(key: winKey, at: now)
+        if !focusSampleInFlight {
+            focusSampleInFlight = true
+            let pid = front.processIdentifier
+            let appName = front.localizedName ?? "应用"
+            windowScanQueue.async { [weak self] in
+                let winKey = WindowAXController.currentFocusedWindowKey(pid: pid, appName: appName)
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.focusSampleInFlight = false
+                    let sampleNow = Date().timeIntervalSinceReferenceDate
+                    let inGrace = (sampleNow - self.lastCommitAt) < 0.15
+                    if let winKey, winKey != self.lastTrackedWindowKey {
+                        if !inGrace || winKey == self.lastCommittedKey {
+                            self.lastTrackedWindowKey = winKey
+                            self.lastTrackedWindowPID = pid
+                            self.mruTracker.recordWindowFocus(key: winKey, at: sampleNow)
+                        }
+                    }
+                }
             }
         }
         if let bundleID = front.bundleIdentifier,

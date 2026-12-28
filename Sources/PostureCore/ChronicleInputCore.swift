@@ -470,6 +470,21 @@ public struct InputRhythmBucket: Sendable {
         pointerDistancePx += min(dist, 5000)
     }
 
+    public mutating func mergePointerDeltas(
+        clicks: Int,
+        scrolls: Int,
+        pointerDistancePx: Double,
+        earliestAt: Double
+    ) {
+        guard (clicks > 0 || scrolls > 0 || pointerDistancePx > 0), earliestAt > 0 else { return }
+        ensureWindowStart(earliestAt)
+        mouseClicks += max(0, clicks)
+        scrollEvents += max(0, scrolls)
+        if pointerDistancePx.isFinite && pointerDistancePx > 0 {
+            self.pointerDistancePx += pointerDistancePx
+        }
+    }
+
     public mutating func flush(
         at now: Double,
         minWindowSeconds: Double = 30.0,

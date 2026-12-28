@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 
 /// 宿主统一服务容器：集中管理所有跨插件共享的传感、热键、共鸣与记忆总线，
@@ -31,9 +32,17 @@ final class HostServices {
         self.presence = presence ?? CompanionPresenceHub(defaults: defaults)
         self.lifecycle = lifecycle ?? SystemLifecycleService(observeSystem: observeSystem)
         self.vision = vision ?? VisionSensorService()
-        self.workspace = workspace ?? WorkspaceSensorService()
+        let workspaceService = workspace ?? WorkspaceSensorService()
+        self.workspace = workspaceService
         self.clipboard = clipboard ?? ClipboardSensorService()
-        self.input = input ?? InputSensorService()
+        self.input = input ?? InputSensorService(frontAppContextProvider: { [weak workspaceService] in
+            guard let front = NSWorkspace.shared.frontmostApplication else { return nil }
+            let bundle = front.bundleIdentifier ?? ""
+            let name = front.localizedName ?? ""
+            let obs = workspaceService?.lastObservation
+            let title = (obs?.signal.pid == front.processIdentifier) ? (obs?.signal.windowTitle ?? "") : ""
+            return (bundle, name, title)
+        })
         self.hotkeys = hotkeys ?? GlobalHotkeyCenter.shared
         let bus = chronicleBus ?? ChronicleBus()
         self.chronicleBus = bus

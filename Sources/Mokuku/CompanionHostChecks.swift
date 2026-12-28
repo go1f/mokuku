@@ -208,6 +208,10 @@ enum CompanionHostChecks {
                 }
             }
         }
+        window.close()
+        try require(host.settingsWindow == nil && window.contentView == nil, "Closing settings window must release contentView to stop hidden TimelineView")
+        host.showSettings()
+        try require(host.settingsWindow != nil && host.settingsWindow !== window, "Reopening settings must recreate window cleanly")
 
         let sample = BubbleSnapshot(alerts: [
             BubbleMessage(id: "head", title: "", message: "头向左扶正", seconds: 5, recovering: false)
@@ -457,6 +461,11 @@ enum CompanionHostChecks {
         thread.foldOrbit()
         try require(thread.phase == .folded)
         thread.toggleDemo()
+        let orbitDetachDeadline = Date().addingTimeInterval(2.0)
+        while thread.panel.contentView != nil && Date() < orbitDetachDeadline {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        try require(thread.panel.contentView == nil, "Folding orbit HUD must detach hostingView (isVisible=\(thread.panel.isVisible), isOrbitVisible=\(thread.isOrbitVisible), alpha=\(thread.panel.alphaValue), phase=\(thread.phase), view=\(String(describing: thread.panel.contentView)))")
         // 核验语义模型端到端（可选回环 Mock 环境变量）：归并 + 长期记忆提炼 + 分应用省流规则沉淀 + Opt-In 脱敏导出
         if let mockURL = ProcessInfo.processInfo.environment["MOKUKU_SEMANTIC_MOCK_URL"] {
             let mockCfg = SemanticServiceConfig(baseURL: mockURL, model: "mock-v22", trafficMode: .unlimited)

@@ -96,6 +96,19 @@ struct ChronicleInputChecks {
         try expect(abs(summary.pointerDistancePx - 50) < 0.1, "Expected 50px pointer distance")
         try expect(summary.interKeyMedianMs != nil && summary.interKeyP90Ms != nil, "Expected latency percentiles")
         try expect(bucket.isEmpty, "Bucket should reset after flush")
+
+        // 批量合入指针/点击/滚轮增量（避免高频事件逐条唤醒主线程）
+        bucket.mergePointerDeltas(clicks: 3, scrolls: 5, pointerDistancePx: 120.4, earliestAt: 50.0)
+        bucket.mergePointerDeltas(clicks: 2, scrolls: 1, pointerDistancePx: 30.2, earliestAt: 60.0)
+        try expect(bucket.flush(at: 70.0, minWindowSeconds: 30.0) == nil, "Merged deltas should respect window start 50.0")
+        guard let merged = bucket.flush(at: 81.0, minWindowSeconds: 30.0) else {
+            throw Failure("Expected merged rhythm summary")
+        }
+        try expect(abs(merged.windowStart - 50.0) < 0.001, "Expected earliestAt as windowStart")
+        try expect(merged.mouseClicks == 5, "Expected 5 merged clicks")
+        try expect(merged.scrollEvents == 6, "Expected 6 merged scrolls")
+        try expect(abs(merged.pointerDistancePx - 151.0) < 0.1, "Expected rounded merged pointer distance 151")
+        try expect(bucket.isEmpty, "Bucket should reset after merged flush")
     }
 
     func hiddenBubbleCadence() throws {

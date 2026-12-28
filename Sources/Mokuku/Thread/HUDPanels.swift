@@ -162,6 +162,7 @@ final class OrbitCanvasController {
             isDismissing = false
             resetLayerTransform()
             applyAlphaImmediately(1.0)
+            detachHostingView()
             return
         }
 
@@ -170,6 +171,7 @@ final class OrbitCanvasController {
             panel.orderOut(nil)
             resetLayerTransform()
             applyAlphaImmediately(1.0)
+            detachHostingView()
             return
         }
 
@@ -207,12 +209,17 @@ final class OrbitCanvasController {
                 self.panel.orderOut(nil)
                 self.resetLayerTransform()
                 self.applyAlphaImmediately(1.0)
+                self.detachHostingView()
             }
         })
     }
 
     func shutdown() {
         hide(animated: false)
+        detachHostingView()
+    }
+
+    private func detachHostingView() {
         panel.contentView = nil
         hostingView = nil
         lastRenderSignature = nil

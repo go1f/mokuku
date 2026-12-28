@@ -1,5 +1,5 @@
 import AppKit
-import ApplicationServices
+@preconcurrency import ApplicationServices
 import CoreGraphics
 import Darwin
 import Foundation
@@ -22,6 +22,7 @@ func axWindowNumber(for element: AXUIElement) -> UInt32? {
 /// 窗口 AX 操作、高频 App 一键 Toggle 与跨屏几何枚举控制器。
 @MainActor
 final class WindowAXController {
+    nonisolated static let axFocusQueue = DispatchQueue(label: "com.kojyufu.mokuku.window-focus", qos: .userInteractive)
     private var undoHistory = WindowUndoHistory(maxDepth: 10)
 
     static var isAccessibilityTrusted: Bool {
@@ -147,88 +148,136 @@ final class WindowAXController {
         activateApplicationReliably(app, targetWindow: nil)
     }
 
-    static func activateBrowserWindowReliably(bundleID: String, preferredTitle: String) {
+    static func activateBrowserWindowReliably(bundleID: String, preferredTitle: String, cachedElement: AXUIElement? = nil) {
         let myPID = ProcessInfo.processInfo.processIdentifier
         guard let app = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
             .first(where: { !$0.isTerminated && $0.processIdentifier != myPID }) else {
             return
         }
-        var matchedWindow: AXUIElement?
+        let pid = app.processIdentifier
+        let needle = preferredTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        // 主线程先零 IPC 置前应用（< 0.5ms），跨进程 AX 查窗与置顶全部异步走 .userInteractive 队列
+        activateAppKitOnly(app)
         if isAccessibilityTrusted {
-            let appEl = AXUIElementCreateApplication(app.processIdentifier)
-            AXUIElementSetMessagingTimeout(appEl, 0.2)
-            var rawWindows: CFTypeRef?
-            if AXUIElementCopyAttributeValue(appEl, kAXWindowsAttribute as CFString, &rawWindows) == .success,
-               let windows = rawWindows as? [AXUIElement] {
-                let needle = preferredTitle.trimmingCharacters(in: .whitespacesAndNewlines)
-                func windowTitle(_ el: AXUIElement) -> String {
-                    var ref: CFTypeRef?
-                    guard AXUIElementCopyAttributeValue(el, kAXTitleAttribute as CFString, &ref) == .success else { return "" }
-                    return (ref as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                }
-                func isStandard(_ el: AXUIElement) -> Bool {
-                    var ref: CFTypeRef?
-                    let sub = (AXUIElementCopyAttributeValue(el, kAXSubroleAttribute as CFString, &ref) == .success ? ref as? String : nil) ?? ""
-                    return sub.isEmpty || sub == (kAXStandardWindowSubrole as String)
-                }
-                if !needle.isEmpty {
-                    matchedWindow = windows.first { windowTitle($0) == needle }
-                        ?? windows.first {
-                            let t = windowTitle($0)
-                            return !t.isEmpty && (t.contains(needle) || needle.contains(t))
-                        }
-                }
-                if matchedWindow == nil {
-                    matchedWindow = windows.first(where: isStandard)
-                }
+            axFocusQueue.async {
+                let appEl = AXUIElementCreateApplication(pid)
+                AXUIElementSetMessagingTimeout(appEl, 0.08)
+                let matchedWindow = Self.resolveBrowserWindow(
+                    appEl: appEl,
+                    preferredTitle: needle,
+                    cachedElement: cachedElement
+                )
+                Self.performAXRaise(appEl: appEl, targetWindow: matchedWindow)
             }
         }
-        activateApplicationReliably(app, targetWindow: matchedWindow)
+        scheduleActivationConfirmation(app: app, pid: pid, resolveWindow: { appEl in
+            Self.resolveBrowserWindow(appEl: appEl, preferredTitle: needle, cachedElement: cachedElement)
+        })
     }
 
     static func activateApplicationReliably(_ app: NSRunningApplication, targetWindow: AXUIElement? = nil) {
         guard !app.isTerminated else { return }
-        app.unhide()
+        let pid = app.processIdentifier
+        activateAppKitOnly(app)
 
-        let appEl = AXUIElementCreateApplication(app.processIdentifier)
-        AXUIElementSetMessagingTimeout(appEl, 0.2)
-
-        if let targetWindow, isAccessibilityTrusted {
-            AXUIElementSetMessagingTimeout(targetWindow, 0.2)
-            var minVal: CFTypeRef?
-            if AXUIElementCopyAttributeValue(targetWindow, kAXMinimizedAttribute as CFString, &minVal) == .success,
-               (minVal as? Bool) == true {
-                AXUIElementSetAttributeValue(targetWindow, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+        if isAccessibilityTrusted {
+            axFocusQueue.async {
+                let appEl = AXUIElementCreateApplication(pid)
+                AXUIElementSetMessagingTimeout(appEl, 0.08)
+                Self.performAXRaise(appEl: appEl, targetWindow: targetWindow)
             }
         }
 
+        scheduleActivationConfirmation(app: app, pid: pid, resolveWindow: { _ in targetWindow })
+    }
+
+    private static func activateAppKitOnly(_ app: NSRunningApplication) {
+        guard !app.isTerminated else { return }
+        app.unhide()
         if NSApp.isActive {
             NSApp.yieldActivation(to: app)
         }
         _ = app.activate(options: [.activateIgnoringOtherApps])
+    }
 
-        if isAccessibilityTrusted {
-            AXUIElementSetAttributeValue(appEl, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
-            if let targetWindow {
-                AXUIElementSetAttributeValue(targetWindow, kAXMainAttribute as CFString, kCFBooleanTrue)
-                AXUIElementSetAttributeValue(targetWindow, kAXFocusedAttribute as CFString, kCFBooleanTrue)
-                AXUIElementPerformAction(targetWindow, kAXRaiseAction as CFString)
-            }
-        }
-
+    private static func scheduleActivationConfirmation(
+        app: NSRunningApplication,
+        pid: pid_t,
+        resolveWindow: @escaping @Sendable (AXUIElement) -> AXUIElement?
+    ) {
         // 35ms 后补发一次确认：解决多窗口应用（Chrome/VSCode/Finder）或后台 CGEventTap 触发时被旧窗盖住的问题
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.035) {
             guard !app.isTerminated else { return }
             if !app.isActive {
                 _ = app.activate(options: [.activateIgnoringOtherApps])
             }
-            if isAccessibilityTrusted {
-                AXUIElementSetAttributeValue(appEl, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
-                if let targetWindow {
-                    AXUIElementSetAttributeValue(targetWindow, kAXMainAttribute as CFString, kCFBooleanTrue)
-                    AXUIElementPerformAction(targetWindow, kAXRaiseAction as CFString)
+            guard isAccessibilityTrusted else { return }
+            axFocusQueue.async {
+                let appEl = AXUIElementCreateApplication(pid)
+                AXUIElementSetMessagingTimeout(appEl, 0.08)
+                let win = resolveWindow(appEl)
+                Self.performAXRaise(appEl: appEl, targetWindow: win, unminimize: false)
+            }
+        }
+    }
+
+    nonisolated private static func resolveBrowserWindow(
+        appEl: AXUIElement,
+        preferredTitle: String,
+        cachedElement: AXUIElement?
+    ) -> AXUIElement? {
+        if let cachedElement {
+            AXUIElementSetMessagingTimeout(cachedElement, 0.06)
+            var ref: CFTypeRef?
+            if AXUIElementCopyAttributeValue(cachedElement, kAXTitleAttribute as CFString, &ref) == .success {
+                let cachedTitle = (ref as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                if preferredTitle.isEmpty || cachedTitle == preferredTitle || cachedTitle.contains(preferredTitle) || preferredTitle.contains(cachedTitle) {
+                    return cachedElement
                 }
             }
+        }
+        var rawWindows: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(appEl, kAXWindowsAttribute as CFString, &rawWindows) == .success,
+              let windows = rawWindows as? [AXUIElement] else {
+            return cachedElement
+        }
+        func windowTitle(_ el: AXUIElement) -> String {
+            var ref: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(el, kAXTitleAttribute as CFString, &ref) == .success else { return "" }
+            return (ref as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        }
+        func isStandard(_ el: AXUIElement) -> Bool {
+            var ref: CFTypeRef?
+            let sub = (AXUIElementCopyAttributeValue(el, kAXSubroleAttribute as CFString, &ref) == .success ? ref as? String : nil) ?? ""
+            return sub.isEmpty || sub == (kAXStandardWindowSubrole as String)
+        }
+        if !preferredTitle.isEmpty {
+            if let exact = windows.first(where: { windowTitle($0) == preferredTitle }) { return exact }
+            if let partial = windows.first(where: {
+                let t = windowTitle($0)
+                return !t.isEmpty && (t.contains(preferredTitle) || preferredTitle.contains(t))
+            }) {
+                return partial
+            }
+        }
+        return windows.first(where: isStandard) ?? cachedElement
+    }
+
+    nonisolated private static func performAXRaise(appEl: AXUIElement, targetWindow: AXUIElement?, unminimize: Bool = true) {
+        if unminimize, let targetWindow {
+            AXUIElementSetMessagingTimeout(targetWindow, 0.08)
+            var minVal: CFTypeRef?
+            if AXUIElementCopyAttributeValue(targetWindow, kAXMinimizedAttribute as CFString, &minVal) == .success,
+               (minVal as? Bool) == true {
+                AXUIElementSetAttributeValue(targetWindow, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+            }
+        }
+        AXUIElementSetAttributeValue(appEl, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+        if let targetWindow {
+            AXUIElementSetMessagingTimeout(targetWindow, 0.08)
+            AXUIElementSetAttributeValue(targetWindow, kAXMainAttribute as CFString, kCFBooleanTrue)
+            AXUIElementSetAttributeValue(targetWindow, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+            AXUIElementPerformAction(targetWindow, kAXRaiseAction as CFString)
         }
     }
 
@@ -266,7 +315,7 @@ final class WindowAXController {
 
     // MARK: - 窗口枚举与聚焦
 
-    private static func windowItemID(pid: Int32, window: AXUIElement, appName: String) -> String {
+    nonisolated private static func windowItemID(pid: Int32, window: AXUIElement, appName: String) -> String {
         if let wid = axWindowNumber(for: window) {
             return "win:\(pid):\(wid)"
         }
@@ -277,25 +326,25 @@ final class WindowAXController {
         return "win:\(pid):\(title)"
     }
 
-    func currentFocusedWindowKey() -> String? {
-        guard let front = NSWorkspace.shared.frontmostApplication,
-              front.processIdentifier != ProcessInfo.processInfo.processIdentifier else {
-            return nil
-        }
-        let pid = front.processIdentifier
-        let appName = front.localizedName ?? "应用"
-
-        if Self.isAccessibilityTrusted {
+    nonisolated static func currentFocusedWindowKey(pid: pid_t, appName: String) -> String? {
+        if AXIsProcessTrusted() {
             let appElement = AXUIElementCreateApplication(pid)
-            AXUIElementSetMessagingTimeout(appElement, 0.12)
-            if let window = focusedWindow(of: appElement) {
-                return Self.windowItemID(pid: pid, window: window, appName: appName)
+            AXUIElementSetMessagingTimeout(appElement, 0.08)
+            for attr in [kAXFocusedWindowAttribute, kAXMainWindowAttribute] {
+                var value: CFTypeRef?
+                if AXUIElementCopyAttributeValue(appElement, attr as CFString, &value) == .success,
+                   let value, CFGetTypeID(value) == AXUIElementGetTypeID() {
+                    let win = value as! AXUIElement
+                    AXUIElementSetMessagingTimeout(win, 0.08)
+                    return Self.windowItemID(pid: pid, window: win, appName: appName)
+                }
             }
             var rawWindows: CFTypeRef?
             if AXUIElementCopyAttributeValue(appElement, kAXWindowsAttribute as CFString, &rawWindows) == .success,
                let windows = rawWindows as? [AXUIElement] {
                 if let standard = windows.first(where: { win in
-                    let subrole = axStringAttribute(kAXSubroleAttribute, on: win) ?? ""
+                    var subRef: CFTypeRef?
+                    let subrole = (AXUIElementCopyAttributeValue(win, kAXSubroleAttribute as CFString, &subRef) == .success ? subRef as? String : nil) ?? ""
                     return subrole.isEmpty || subrole == (kAXStandardWindowSubrole as String)
                 }) {
                     return Self.windowItemID(pid: pid, window: standard, appName: appName)
@@ -316,6 +365,14 @@ final class WindowAXController {
             return "win:\(pid):\(wid)"
         }
         return nil
+    }
+
+    func currentFocusedWindowKey() -> String? {
+        guard let front = NSWorkspace.shared.frontmostApplication,
+              front.processIdentifier != ProcessInfo.processInfo.processIdentifier else {
+            return nil
+        }
+        return Self.currentFocusedWindowKey(pid: front.processIdentifier, appName: front.localizedName ?? "应用")
     }
 
     func enumerateWindows() -> [SwitcherItem] {
@@ -507,34 +564,56 @@ final class WindowAXController {
 
     func focusWindow(pid: Int32, windowNumber: UInt32, title: String, cachedElement: AXUIElement? = nil) {
         guard let app = NSRunningApplication(processIdentifier: pid), !app.isTerminated else { return }
+        Self.activateAppKitOnly(app)
 
-        var targetWindow: AXUIElement?
         if Self.isAccessibilityTrusted {
-            // 快路径：直接复用后台快照里的 AXUIElement，跳过昂贵的 kAXWindowsAttribute 枚举
-            if let cachedElement {
-                AXUIElementSetMessagingTimeout(cachedElement, 0.1)
-                if windowNumber == 0 || axWindowNumber(for: cachedElement) == windowNumber {
-                    targetWindow = cachedElement
-                }
-            }
-            if targetWindow == nil {
+            Self.axFocusQueue.async {
                 let appEl = AXUIElementCreateApplication(pid)
-                AXUIElementSetMessagingTimeout(appEl, 0.2)
-                var rawWindows: CFTypeRef?
-                if AXUIElementCopyAttributeValue(appEl, kAXWindowsAttribute as CFString, &rawWindows) == .success,
-                   let windows = rawWindows as? [AXUIElement] {
-                    targetWindow = windows.first { win in
-                        if windowNumber != 0, axWindowNumber(for: win) == windowNumber { return true }
-                        return false
-                    } ?? windows.first { win in
-                        let t = (axTitle(of: win) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                        return !title.isEmpty && t == title
-                    }
-                }
+                AXUIElementSetMessagingTimeout(appEl, 0.08)
+                let resolved = Self.resolveTargetWindow(
+                    appEl: appEl,
+                    windowNumber: windowNumber,
+                    title: title,
+                    cachedElement: cachedElement
+                )
+                Self.performAXRaise(appEl: appEl, targetWindow: resolved)
             }
         }
 
-        Self.activateApplicationReliably(app, targetWindow: targetWindow)
+        Self.scheduleActivationConfirmation(app: app, pid: pid) { appEl in
+            Self.resolveTargetWindow(appEl: appEl, windowNumber: windowNumber, title: title, cachedElement: cachedElement)
+        }
+    }
+
+    nonisolated private static func resolveTargetWindow(
+        appEl: AXUIElement,
+        windowNumber: UInt32,
+        title: String,
+        cachedElement: AXUIElement?
+    ) -> AXUIElement? {
+        if let cachedElement {
+            AXUIElementSetMessagingTimeout(cachedElement, 0.06)
+            if windowNumber == 0 || axWindowNumber(for: cachedElement) == windowNumber {
+                return cachedElement
+            }
+        }
+        var rawWindows: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(appEl, kAXWindowsAttribute as CFString, &rawWindows) == .success,
+              let windows = rawWindows as? [AXUIElement] else {
+            return cachedElement
+        }
+        if windowNumber != 0, let matched = windows.first(where: { axWindowNumber(for: $0) == windowNumber }) {
+            return matched
+        }
+        if !title.isEmpty, let matched = windows.first(where: { win in
+            var ref: CFTypeRef?
+            let t = (AXUIElementCopyAttributeValue(win, kAXTitleAttribute as CFString, &ref) == .success ? ref as? String : nil)?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return t == title
+        }) {
+            return matched
+        }
+        return cachedElement
     }
 
     // MARK: - 私有 AX 辅助

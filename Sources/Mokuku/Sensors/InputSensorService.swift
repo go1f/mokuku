@@ -1,5 +1,5 @@
 import AppKit
-import ApplicationServices
+@preconcurrency import ApplicationServices
 import Carbon.HIToolbox
 import CoreGraphics
 import Foundation
@@ -13,9 +13,10 @@ struct PasteShortcutEvent: Equatable, Sendable {
 }
 
 /// 宿主共享 L3 被动输入传感服务：
-/// - 使用 `.listenOnly` + `.tailAppendEventTap`，不阻塞、不改写系统事件，与 `OptionTabEventTap`（`.defaultTap` + `.headInsertEventTap`）完全兼容；
-/// - 严格遵循隐私默认：`IsSecureEventInputEnabled()` 开启时绝不读取键码/字符，仅递增 `secureBlockedEvents` 计数；
-/// - 支持英文直录 + 中文 IME（AX 焦点文本框差量）组句，以及 30 秒输入节奏聚合。
+/// - `.listenOnly` + `.tailAppendEventTap` 运行在独立后台线程的 `CFRunLoop` 中，绝不阻塞主线程与系统输入法；
+/// - 鼠标移动/滚轮/点击在 Tap 线程锁内直接聚合，仅在定时 flush 时一次性合入主线程，消除 `Task { @MainActor }` 风暴；
+/// - 按键上下文读取宿主缓存，零同步跨进程 AX IPC；中文 IME 上屏差量采样改为后台队列 + 0.55s 尾随防抖；
+/// - 严格遵循隐私默认：`IsSecureEventInputEnabled()` 开启时绝不读取键码/字符，仅递增 `secureBlockedEvents` 计数。
 @MainActor
 final class InputSensorService {
     nonisolated(unsafe) static var disableSystemHooksForTesting = false
@@ -40,6 +41,7 @@ final class InputSensorService {
         }
     }
 
+    private let frontAppContextProvider: (@MainActor () -> (bundle: String, name: String, title: String)?)?
     private var leases: [String: Lease] = [:]
     private var utteranceObservers: [String: @MainActor (CommittedUtterance) -> Void] = [:]
     private var rhythmObservers: [String: @MainActor (InputRhythmSummary) -> Void] = [:]
@@ -49,20 +51,55 @@ final class InputSensorService {
     private var rhythmBucket = InputRhythmBucket()
     private var flushTimer: Timer?
 
-    private var eventTap: CFMachPort?
-    private var runLoopSource: CFRunLoopSource?
-    private let tapStateLock = NSLock()
-    private var _lastPointerSampleAt: Double = 0
-    private var _lastPointerLocation: CGPoint?
-    private var _captureUtterancesFlag = false
-    private var _captureRhythmFlag = false
+    private let tapLifecycleLock = NSLock()
+    nonisolated(unsafe) private var eventTap: CFMachPort?
+    nonisolated(unsafe) private var runLoopSource: CFRunLoopSource?
+    nonisolated(unsafe) private var tapRunLoop: CFRunLoop?
+    nonisolated(unsafe) private var tapThread: Thread?
 
-    // 中文 IME AX 上屏差量追踪（仅在非密码框 + 非 Secure Input + 已授权辅助功能时读取）
+    private let tapStateLock = NSLock()
+    nonisolated(unsafe) private var _lastPointerSampleAt: Double = 0
+    nonisolated(unsafe) private var _lastPointerLocation: CGPoint?
+    nonisolated(unsafe) private var _captureUtterancesFlag = false
+    nonisolated(unsafe) private var _captureRhythmFlag = false
+    nonisolated(unsafe) private var _hasPasteObserversFlag = false
+    nonisolated(unsafe) private var _pendingClicks = 0
+    nonisolated(unsafe) private var _pendingScrolls = 0
+    nonisolated(unsafe) private var _pendingPointerDist = 0.0
+    nonisolated(unsafe) private var _pendingEarliestAt = 0.0
+
+    // 输入法状态缓存（监听系统切换通知，避免每次按键调用 TISCopyCurrentKeyboardInputSource）
+    private var cachedIMEActive = false
+    nonisolated(unsafe) private var imeObserver: NSObjectProtocol?
+
+    // 中文 IME AX 上屏差量追踪（完全在后台低优串行队列异步防抖采样，绝不阻塞主线程或 IME 上屏）
+    private let axSampleQueue = DispatchQueue(label: "com.kojyufu.mokuku.input-ax-sample", qos: .utility)
+    private var pendingAXSampleWork: DispatchWorkItem?
+    private var axSampleInFlight = false
     private var lastAXElementKey: String = ""
     private var lastAXText: String = ""
     private var lastNonASCIIKeyAt: Double = 0
 
-    var isTapRunning: Bool { eventTap != nil }
+    init(frontAppContextProvider: (@MainActor () -> (bundle: String, name: String, title: String)?)? = nil) {
+        self.frontAppContextProvider = frontAppContextProvider
+        if !Self.disableSystemHooksForTesting {
+            cachedIMEActive = Self.isLikelyIMEActive()
+            installIMEObserver()
+        }
+    }
+
+    deinit {
+        if let imeObserver {
+            DistributedNotificationCenter.default().removeObserver(imeObserver)
+        }
+        stopTapUnlockedFromDeinit()
+    }
+
+    var isTapRunning: Bool {
+        tapLifecycleLock.lock()
+        defer { tapLifecycleLock.unlock() }
+        return eventTap != nil
+    }
     var activeLeaseCount: Int { leases.count }
 
     func setUtteranceObserver(id: String, handler: (@MainActor (CommittedUtterance) -> Void)?) {
@@ -78,6 +115,9 @@ final class InputSensorService {
     func setPasteShortcutObserver(id: String, handler: (@MainActor (PasteShortcutEvent) -> Void)?) {
         if let handler { pasteObservers[id] = handler }
         else { pasteObservers.removeValue(forKey: id) }
+        tapStateLock.lock()
+        _hasPasteObserversFlag = !pasteObservers.isEmpty
+        tapStateLock.unlock()
     }
 
     func acquire(consumerID: String, captureUtterances: Bool, captureRhythm: Bool) {
@@ -86,6 +126,10 @@ final class InputSensorService {
             return
         }
         leases[consumerID] = Lease(captureUtterances: captureUtterances, captureRhythm: captureRhythm)
+        if !Self.disableSystemHooksForTesting {
+            cachedIMEActive = Self.isLikelyIMEActive()
+            installIMEObserver()
+        }
         syncTapState()
     }
 
@@ -96,13 +140,68 @@ final class InputSensorService {
 
     func shutdown() {
         let now = ProcessInfo.processInfo.systemUptime
+        cancelPendingAXSample()
+        drainPendingPointerDeltas()
         flushBuffers(at: now, force: true)
         leases.removeAll()
         utteranceObservers.removeAll()
         rhythmObservers.removeAll()
         pasteObservers.removeAll()
+        tapStateLock.lock()
+        _captureUtterancesFlag = false
+        _captureRhythmFlag = false
+        _hasPasteObserversFlag = false
+        tapStateLock.unlock()
+        removeIMEObserver()
         stopTap()
         stopFlushTimer()
+    }
+
+    private func installIMEObserver() {
+        guard imeObserver == nil else { return }
+        imeObserver = DistributedNotificationCenter.default().addObserver(
+            forName: NSNotification.Name(kTISNotifySelectedKeyboardInputSourceChanged as String),
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, !Self.disableSystemHooksForTesting else { return }
+                self.cachedIMEActive = Self.isLikelyIMEActive()
+            }
+        }
+    }
+
+    private func removeIMEObserver() {
+        if let imeObserver {
+            DistributedNotificationCenter.default().removeObserver(imeObserver)
+            self.imeObserver = nil
+        }
+    }
+
+    private func cancelPendingAXSample() {
+        pendingAXSampleWork?.cancel()
+        pendingAXSampleWork = nil
+    }
+
+    private func drainPendingPointerDeltas() {
+        tapStateLock.lock()
+        let clicks = _pendingClicks
+        let scrolls = _pendingScrolls
+        let dist = _pendingPointerDist
+        let earliest = _pendingEarliestAt
+        _pendingClicks = 0
+        _pendingScrolls = 0
+        _pendingPointerDist = 0
+        _pendingEarliestAt = 0
+        tapStateLock.unlock()
+        if clicks > 0 || scrolls > 0 || dist > 0 {
+            rhythmBucket.mergePointerDeltas(
+                clicks: clicks,
+                scrolls: scrolls,
+                pointerDistancePx: dist,
+                earliestAt: earliest
+            )
+        }
     }
 
     private func syncTapState() {
@@ -116,6 +215,8 @@ final class InputSensorService {
 
         if leases.isEmpty {
             let now = ProcessInfo.processInfo.systemUptime
+            cancelPendingAXSample()
+            drainPendingPointerDeltas()
             flushBuffers(at: now, force: true)
             stopTap()
             stopFlushTimer()
@@ -127,7 +228,7 @@ final class InputSensorService {
             stopTap()
             return
         }
-        if eventTap == nil {
+        if !isTapRunning {
             startTap()
         }
     }
@@ -151,9 +252,10 @@ final class InputSensorService {
 
     private func periodicFlush() {
         let now = ProcessInfo.processInfo.systemUptime
+        drainPendingPointerDeltas()
         if _shouldCaptureUtterances && lastNonASCIIKeyAt > 0 && (now - lastNonASCIIKeyAt) >= 3.5 {
             lastNonASCIIKeyAt = 0
-            sampleFocusedAXTextIfSafe(at: now)
+            triggerAsyncAXTextSample(at: now)
         }
         flushBuffers(at: now, force: false)
     }
@@ -165,6 +267,7 @@ final class InputSensorService {
     }
 
     private func flushBuffers(at now: Double, force: Bool) {
+        drainPendingPointerDeltas()
         if let utterance = utteranceBuffer.flushIfIdle(at: now, force: force) {
             emitUtterance(utterance)
         }
@@ -175,50 +278,119 @@ final class InputSensorService {
 
     private func startTap() {
         stopTap()
-        let mask: CGEventMask =
-            (1 << CGEventType.keyDown.rawValue) |
-            (1 << CGEventType.leftMouseDown.rawValue) |
-            (1 << CGEventType.rightMouseDown.rawValue) |
-            (1 << CGEventType.scrollWheel.rawValue) |
-            (1 << CGEventType.mouseMoved.rawValue)
+        final class StartBox: @unchecked Sendable { var started = false }
+        let box = StartBox()
+        let semaphore = DispatchSemaphore(value: 0)
+        let thread = Thread { [weak self] in
+            guard let self else {
+                semaphore.signal()
+                return
+            }
+            let mask: CGEventMask =
+                (1 << CGEventType.keyDown.rawValue) |
+                (1 << CGEventType.leftMouseDown.rawValue) |
+                (1 << CGEventType.rightMouseDown.rawValue) |
+                (1 << CGEventType.scrollWheel.rawValue) |
+                (1 << CGEventType.mouseMoved.rawValue)
 
-        let refcon = UnsafeMutableRawPointer(Unmanaged.passUnretained(self).toOpaque())
-        guard let tap = CGEvent.tapCreate(
-            tap: .cgSessionEventTap,
-            place: .tailAppendEventTap,
-            options: .listenOnly,
-            eventsOfInterest: mask,
-            callback: { _, type, event, refcon in
-                guard let refcon else { return Unmanaged.passUnretained(event) }
-                let service = Unmanaged<InputSensorService>.fromOpaque(refcon).takeUnretainedValue()
-                service.handleRawCGEvent(type: type, event: event)
-                return Unmanaged.passUnretained(event)
-            },
-            userInfo: refcon
-        ) else {
-            return
+            let refcon = UnsafeMutableRawPointer(Unmanaged.passUnretained(self).toOpaque())
+            guard let tap = CGEvent.tapCreate(
+                tap: .cgSessionEventTap,
+                place: .tailAppendEventTap,
+                options: .listenOnly,
+                eventsOfInterest: mask,
+                callback: { _, type, event, refcon in
+                    guard let refcon else { return Unmanaged.passUnretained(event) }
+                    let service = Unmanaged<InputSensorService>.fromOpaque(refcon).takeUnretainedValue()
+                    service.handleRawCGEvent(type: type, event: event)
+                    return Unmanaged.passUnretained(event)
+                },
+                userInfo: refcon
+            ) else {
+                semaphore.signal()
+                return
+            }
+
+            let rl = CFRunLoopGetCurrent()
+            let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
+            self.tapLifecycleLock.lock()
+            self.eventTap = tap
+            self.runLoopSource = source
+            self.tapRunLoop = rl
+            self.tapLifecycleLock.unlock()
+
+            CFRunLoopAddSource(rl, source, .commonModes)
+            CGEvent.tapEnable(tap: tap, enable: true)
+            box.started = true
+            semaphore.signal()
+
+            CFRunLoopRun()
+
+            self.tapLifecycleLock.lock()
+            let matchesCurrent = (self.eventTap === tap)
+            if matchesCurrent {
+                self.eventTap = nil
+                self.runLoopSource = nil
+                self.tapRunLoop = nil
+                self.tapThread = nil
+            }
+            self.tapLifecycleLock.unlock()
+            if let source, let rl {
+                CFRunLoopRemoveSource(rl, source, .commonModes)
+            }
+            CGEvent.tapEnable(tap: tap, enable: false)
+            CFMachPortInvalidate(tap)
         }
-        eventTap = tap
-        let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
-        runLoopSource = source
-        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
-        CGEvent.tapEnable(tap: tap, enable: true)
+        thread.name = "com.kojyufu.mokuku.input-sensor-tap"
+        thread.qualityOfService = .utility
+        tapLifecycleLock.lock()
+        tapThread = thread
+        tapLifecycleLock.unlock()
+        thread.start()
+        _ = semaphore.wait(timeout: .now() + 1.0)
+        if !box.started {
+            tapLifecycleLock.lock()
+            if tapThread === thread { tapThread = nil }
+            tapLifecycleLock.unlock()
+        }
     }
 
     private func stopTap() {
-        if let tap = eventTap {
-            CGEvent.tapEnable(tap: tap, enable: false)
-        }
-        if let src = runLoopSource {
-            CFRunLoopRemoveSource(CFRunLoopGetMain(), src, .commonModes)
-        }
-        eventTap = nil
-        runLoopSource = nil
+        cancelPendingAXSample()
+        stopTapUnlockedFromDeinit()
     }
 
-    private func handleRawCGEvent(type: CGEventType, event: CGEvent) {
+    nonisolated private func stopTapUnlockedFromDeinit() {
+        tapLifecycleLock.lock()
+        let tap = eventTap
+        let src = runLoopSource
+        let rl = tapRunLoop
+        eventTap = nil
+        runLoopSource = nil
+        tapRunLoop = nil
+        tapThread = nil
+        tapLifecycleLock.unlock()
+
+        if let tap {
+            CGEvent.tapEnable(tap: tap, enable: false)
+        }
+        if let src, let rl {
+            CFRunLoopRemoveSource(rl, src, .commonModes)
+        }
+        if let tap {
+            CFMachPortInvalidate(tap)
+        }
+        if let rl {
+            CFRunLoopStop(rl)
+        }
+    }
+
+    nonisolated private func handleRawCGEvent(type: CGEventType, event: CGEvent) {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-            if let tap = eventTap {
+            tapLifecycleLock.lock()
+            let tap = eventTap
+            tapLifecycleLock.unlock()
+            if let tap {
                 CGEvent.tapEnable(tap: tap, enable: true)
             }
             return
@@ -227,38 +399,45 @@ final class InputSensorService {
         let now = ProcessInfo.processInfo.systemUptime
         switch type {
         case .leftMouseDown, .rightMouseDown:
-            Task { @MainActor [weak self] in
-                self?.rhythmBucket.recordMouseClick(at: now)
+            tapStateLock.lock()
+            if _captureRhythmFlag {
+                if _pendingEarliestAt <= 0 { _pendingEarliestAt = now }
+                _pendingClicks += 1
             }
+            tapStateLock.unlock()
 
         case .scrollWheel:
-            Task { @MainActor [weak self] in
-                self?.rhythmBucket.recordScroll(at: now)
+            tapStateLock.lock()
+            if _captureRhythmFlag {
+                if _pendingEarliestAt <= 0 { _pendingEarliestAt = now }
+                _pendingScrolls += 1
             }
+            tapStateLock.unlock()
 
         case .mouseMoved:
             let loc = event.location
-            var dx = 0.0
-            var dy = 0.0
-            var shouldEmit = false
             tapStateLock.lock()
-            if (now - _lastPointerSampleAt) >= 0.10 {
+            if _captureRhythmFlag && (now - _lastPointerSampleAt) >= 0.10 {
                 _lastPointerSampleAt = now
                 if let prev = _lastPointerLocation {
-                    dx = Double(loc.x - prev.x)
-                    dy = Double(loc.y - prev.y)
-                    shouldEmit = (dx != 0 || dy != 0)
+                    let dx = Double(loc.x - prev.x)
+                    let dy = Double(loc.y - prev.y)
+                    let dist = (dx * dx + dy * dy).squareRoot()
+                    if dist.isFinite && dist > 0 {
+                        if _pendingEarliestAt <= 0 { _pendingEarliestAt = now }
+                        _pendingPointerDist += min(dist, 5000)
+                    }
                 }
                 _lastPointerLocation = loc
             }
             tapStateLock.unlock()
-            if shouldEmit {
-                Task { @MainActor [weak self] in
-                    self?.rhythmBucket.recordPointerMove(dx: dx, dy: dy, at: now)
-                }
-            }
 
         case .keyDown:
+            tapStateLock.lock()
+            let interested = _captureUtterancesFlag || _captureRhythmFlag || _hasPasteObserversFlag
+            tapStateLock.unlock()
+            guard interested else { return }
+
             // 首要隐私闸门：密码框 / Secure Event Input 开启时，绝不读取键码或 Unicode 字符！
             if IsSecureEventInputEnabled() {
                 Task { @MainActor [weak self] in
@@ -368,88 +547,124 @@ final class InputSensorService {
                 emitUtterance(committed)
             }
 
-            // 若当前为非 ASCII/中文输入法，在 Space / Return 时读取安全的 AX 焦点文本框差量
-            if !Self.disableSystemHooksForTesting && !isCommandOrControl && Self.isLikelyIMEActive() {
+            // 若当前为非 ASCII/中文输入法（使用缓存状态），在 Space / Return 后防抖 0.55s 于后台队列异步采样
+            if !Self.disableSystemHooksForTesting && !isCommandOrControl && cachedIMEActive {
                 lastNonASCIIKeyAt = now
                 if keyCode == 49 || keyCode == 36 || keyCode == 76 {
-                    sampleFocusedAXTextIfSafe(at: now)
+                    scheduleAsyncAXTextSample(delay: 0.55)
                 }
             }
         }
     }
 
-    private func sampleFocusedAXTextIfSafe(at now: Double) {
+    private func scheduleAsyncAXTextSample(delay: Double) {
+        pendingAXSampleWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.pendingAXSampleWork = nil
+                self.triggerAsyncAXTextSample(at: ProcessInfo.processInfo.systemUptime)
+            }
+        }
+        pendingAXSampleWork = work
+        axSampleQueue.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    private func triggerAsyncAXTextSample(at now: Double) {
+        guard !axSampleInFlight, !Self.disableSystemHooksForTesting else { return }
         guard AXIsProcessTrusted(), !IsSecureEventInputEnabled() else { return }
         guard let front = NSWorkspace.shared.frontmostApplication,
               front.processIdentifier != ProcessInfo.processInfo.processIdentifier else {
             return
         }
-        let appEl = AXUIElementCreateApplication(front.processIdentifier)
-        AXUIElementSetMessagingTimeout(appEl, 0.12)
-        var focusedRef: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(appEl, kAXFocusedUIElementAttribute as CFString, &focusedRef) == .success,
-              let focusedRef else {
-            return
-        }
-        let el = focusedRef as! AXUIElement
-        let role = Self.axString(el, kAXRoleAttribute)
-        let subrole = Self.axString(el, kAXSubroleAttribute)
-        let title = Self.axString(el, kAXTitleAttribute)
-        let desc = Self.axString(el, kAXDescriptionAttribute)
-        let placeholder = Self.axString(el, "AXPlaceholderValue")
-
-        if SecretRedactor.isLikelyPasswordContext(role: role, subrole: subrole, title: title, description: desc, placeholder: placeholder) {
-            utteranceBuffer.onSecureInputActivated()
-            lastAXElementKey = ""
-            lastAXText = ""
-            return
-        }
-
-        guard let value = Self.axString(el, kAXValueAttribute), value.count <= 4000 else { return }
-        let elementKey = "\(front.processIdentifier):\(role ?? ""):\(title ?? ""):\(placeholder ?? "")"
-        if elementKey != lastAXElementKey {
-            lastAXElementKey = elementKey
-            lastAXText = value
-            return
-        }
-        guard let delta = UtteranceBuffer.extractCommittedDelta(previous: lastAXText, current: value) else {
-            lastAXText = value
-            return
-        }
-        lastAXText = value
-        let hasCJK = delta.unicodeScalars.contains { $0.value > 0x7F }
-        guard hasCJK else { return }
-
+        let targetPID = front.processIdentifier
         let appBundle = front.bundleIdentifier ?? ""
         let appName = front.localizedName ?? ""
-        let windowTitle = Self.axWindowTitle(appEl) ?? ""
-        if let utterance = utteranceBuffer.ingestAXCommittedText(
-            delta,
-            appBundle: appBundle,
-            appName: appName,
-            windowTitle: windowTitle,
-            at: now
-        ) {
-            emitUtterance(utterance)
+        axSampleInFlight = true
+
+        axSampleQueue.async { [weak self] in
+            enum SampleOutcome: Sendable {
+                case skip
+                case password
+                case text(elementKey: String, value: String, windowTitle: String)
+            }
+
+            let outcome: SampleOutcome = {
+                guard !IsSecureEventInputEnabled() else { return .skip }
+                let appEl = AXUIElementCreateApplication(targetPID)
+                AXUIElementSetMessagingTimeout(appEl, 0.06)
+                var focusedRef: CFTypeRef?
+                guard AXUIElementCopyAttributeValue(appEl, kAXFocusedUIElementAttribute as CFString, &focusedRef) == .success,
+                      let focusedRef else {
+                    return .skip
+                }
+                let el = focusedRef as! AXUIElement
+                AXUIElementSetMessagingTimeout(el, 0.06)
+                let role = Self.axString(el, kAXRoleAttribute)
+                let subrole = Self.axString(el, kAXSubroleAttribute)
+                let title = Self.axString(el, kAXTitleAttribute)
+                let desc = Self.axString(el, kAXDescriptionAttribute)
+                let placeholder = Self.axString(el, "AXPlaceholderValue")
+
+                if SecretRedactor.isLikelyPasswordContext(role: role, subrole: subrole, title: title, description: desc, placeholder: placeholder) {
+                    return .password
+                }
+
+                guard let value = Self.axString(el, kAXValueAttribute), value.count <= 4000 else {
+                    return .skip
+                }
+                let elementKey = "\(targetPID):\(role ?? ""):\(title ?? ""):\(placeholder ?? "")"
+                let windowTitle = Self.axWindowTitle(appEl) ?? ""
+                return .text(elementKey: elementKey, value: value, windowTitle: windowTitle)
+            }()
+
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.axSampleInFlight = false
+                switch outcome {
+                case .skip:
+                    break
+                case .password:
+                    self.utteranceBuffer.onSecureInputActivated()
+                    self.lastAXElementKey = ""
+                    self.lastAXText = ""
+                case let .text(elementKey, value, windowTitle):
+                    if elementKey != self.lastAXElementKey {
+                        self.lastAXElementKey = elementKey
+                        self.lastAXText = value
+                        return
+                    }
+                    guard let delta = UtteranceBuffer.extractCommittedDelta(previous: self.lastAXText, current: value) else {
+                        self.lastAXText = value
+                        return
+                    }
+                    self.lastAXText = value
+                    let hasCJK = delta.unicodeScalars.contains { $0.value > 0x7F }
+                    guard hasCJK else { return }
+                    if let utterance = self.utteranceBuffer.ingestAXCommittedText(
+                        delta,
+                        appBundle: appBundle,
+                        appName: appName,
+                        windowTitle: windowTitle,
+                        at: now
+                    ) {
+                        self.emitUtterance(utterance)
+                    }
+                }
+            }
         }
     }
 
+    /// 零同步 AX IPC 获取前台上下文：优先读取宿主 `WorkspaceSensorService` 缓存，其次退回 `NSWorkspace` 基础信息。
     private func currentFrontAppContext() -> (bundle: String, name: String, title: String) {
         if Self.disableSystemHooksForTesting {
             return ("", "", "")
         }
-        guard let front = NSWorkspace.shared.frontmostApplication else { return ("", "", "") }
-        let bundle = front.bundleIdentifier ?? ""
-        let name = front.localizedName ?? ""
-        let title: String
-        if AXIsProcessTrusted() {
-            let appEl = AXUIElementCreateApplication(front.processIdentifier)
-            AXUIElementSetMessagingTimeout(appEl, 0.08)
-            title = Self.axWindowTitle(appEl) ?? ""
-        } else {
-            title = ""
+        if let provided = frontAppContextProvider?() {
+            return provided
         }
-        return (bundle, name, title)
+        guard let front = NSWorkspace.shared.frontmostApplication else { return ("", "", "") }
+        return (front.bundleIdentifier ?? "", front.localizedName ?? "", "")
     }
 
     private func emitUtterance(_ utterance: CommittedUtterance) {
@@ -467,7 +682,7 @@ final class InputSensorService {
         for key in keys { pasteObservers[key]?(event) }
     }
 
-    private static func shortcutCategory(keyCode: UInt16, hasCmd: Bool, hasCtrl: Bool, hasOption: Bool) -> String? {
+    nonisolated private static func shortcutCategory(keyCode: UInt16, hasCmd: Bool, hasCtrl: Bool, hasOption: Bool) -> String? {
         guard hasCmd || hasCtrl else { return nil }
         if hasCmd && !hasCtrl && !hasOption {
             switch keyCode {
@@ -498,7 +713,7 @@ final class InputSensorService {
             lower.contains("wetype") || lower.contains("kotoeri") || lower.contains("hangul")
     }
 
-    private static func axString(_ element: AXUIElement, _ attribute: String) -> String? {
+    nonisolated private static func axString(_ element: AXUIElement, _ attribute: String) -> String? {
         var ref: CFTypeRef?
         guard AXUIElementCopyAttributeValue(element, attribute as CFString, &ref) == .success,
               let value = ref as? String else {
@@ -507,7 +722,7 @@ final class InputSensorService {
         return value
     }
 
-    private static func axWindowTitle(_ appEl: AXUIElement) -> String? {
+    nonisolated private static func axWindowTitle(_ appEl: AXUIElement) -> String? {
         var winRef: CFTypeRef?
         guard AXUIElementCopyAttributeValue(appEl, kAXFocusedWindowAttribute as CFString, &winRef) == .success,
               let winRef else {
