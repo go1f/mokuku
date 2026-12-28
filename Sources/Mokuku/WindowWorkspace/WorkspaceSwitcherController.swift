@@ -249,11 +249,13 @@ final class WorkspaceSwitcherController: ObservableObject {
     let browserBridge = BrowserTabBridge()
     var chromeBridge: BrowserTabBridge { browserBridge }
     private let eventTap = OptionTabEventTap()
+    private let windowScanQueue = DispatchQueue(label: "com.kojyufu.mokuku.window-scan", qos: .userInitiated)
     private var mruTracker = SwitcherMRUTracker(maxEntries: 300)
     private var gesture = SwitcherGestureMachine(panelDelaySeconds: 0.12)
     private var panelController: WorkspaceSwitcherPanelController?
     private var panelRevealWorkItem: DispatchWorkItem?
-    private var workspaceObserver: NSObjectProtocol?
+    private var windowScanWorkItem: DispatchWorkItem?
+    private var workspaceObservers: [NSObjectProtocol] = []
     private var pollTimer: Timer?
     private var suspensionToken: UUID?
     private var activeGeneration: UInt64 = 0
@@ -263,12 +265,33 @@ final class WorkspaceSwitcherController: ObservableObject {
     private var isHoldMode = false
     private var openPointerLocation: CGPoint = .zero
     private var pointerMovedSinceOpen = false
+    // 纯内存快切会话态：盲按时零 @Published 更新，绝不触发 SwiftUI 重算
+    private var sessionItems: [SwitcherItem] = []
+    private var sessionSelectedIndex: Int = 0
+    private var cachedWindows: [SwitcherItem] = []
+    private var cachedAXByID: [String: AXUIElement] = [:]
+    private var windowScanInFlight = false
+    private var pendingWindowScan = false
     private var lastTrackedWindowKey: String?
+    private var lastTrackedWindowPID: pid_t = 0
     private var lastTrackedBrowserTabKeys: [SupportedBrowser: String] = [:]
     private var lastCommitAt: TimeInterval = 0
     private var lastCommittedKey: String?
+    private var lastCommittedBundleID: String?
     private var lastBrowserRefreshAt: [SupportedBrowser: TimeInterval] = [:]
     private var isStarted = false
+
+    func injectCachedWindowsForCheck(_ windows: [SwitcherItem]) {
+        cachedWindows = windows
+    }
+
+    func prepareSessionForCheck(reverse: Bool = false) {
+        prepareSessionFast(reverse: reverse)
+    }
+
+    var sessionItemIDsForCheck: [String] { sessionItems.map(\.id) }
+    var sessionSelectedIndexForCheck: Int { sessionSelectedIndex }
+    var isPanelShownForCheck: Bool { isPanelShown }
 
     init(
         settings: WindowWorkspaceSettings,
@@ -297,7 +320,8 @@ final class WorkspaceSwitcherController: ObservableObject {
 
         guard !WindowWorkspaceExtension.disableSystemHooksForTesting else { return }
 
-        workspaceObserver = NSWorkspace.shared.notificationCenter.addObserver(
+        let nc = NSWorkspace.shared.notificationCenter
+        workspaceObservers.append(nc.addObserver(
             forName: NSWorkspace.didActivateApplicationNotification,
             object: nil,
             queue: .main
@@ -305,20 +329,39 @@ final class WorkspaceSwitcherController: ObservableObject {
             MainActor.assumeIsolated {
                 self?.handleAppActivated(notification)
             }
+        })
+        for name in [
+            NSWorkspace.didLaunchApplicationNotification,
+            NSWorkspace.didTerminateApplicationNotification,
+            NSWorkspace.didHideApplicationNotification,
+            NSWorkspace.didUnhideApplicationNotification,
+        ] {
+            workspaceObservers.append(nc.addObserver(
+                forName: name,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.scheduleWindowSnapshotRefresh(debounceSeconds: 0.06)
+                }
+            })
         }
 
         workspaceService?.setObserver(id: "window-workspace") { [weak self] obs in
             self?.handleWorkspaceObservation(obs)
         }
 
-        pollTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
+        pollTimer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 self?.sampleCurrentFocus()
+                self?.scheduleWindowSnapshotRefresh(debounceSeconds: 0)
             }
         }
 
         syncEventTapState()
+        browserBridge.warmUpScriptingRuntime()
         sampleCurrentFocus()
+        scheduleWindowSnapshotRefresh(debounceSeconds: 0)
         refreshEnabledBrowsers()
     }
 
@@ -349,15 +392,18 @@ final class WorkspaceSwitcherController: ObservableObject {
         isStarted = false
         panelRevealWorkItem?.cancel()
         panelRevealWorkItem = nil
+        windowScanWorkItem?.cancel()
+        windowScanWorkItem = nil
         eventTap.stop()
         workspaceService?.setObserver(id: "window-workspace", handler: nil)
         workspaceService?.release(consumerID: "window-workspace")
         pollTimer?.invalidate()
         pollTimer = nil
-        if let workspaceObserver {
-            NSWorkspace.shared.notificationCenter.removeObserver(workspaceObserver)
-            self.workspaceObserver = nil
+        let nc = NSWorkspace.shared.notificationCenter
+        for obs in workspaceObservers {
+            nc.removeObserver(obs)
         }
+        workspaceObservers.removeAll()
         if let suspensionToken {
             GlobalHotkeyCenter.shared.removeSuspensionObserver(suspensionToken)
             self.suspensionToken = nil
@@ -409,7 +455,7 @@ final class WorkspaceSwitcherController: ObservableObject {
     func openInteractive() {
         panelRevealWorkItem?.cancel()
         panelRevealWorkItem = nil
-        sampleCurrentFocus()
+        prepareSessionFast(reverse: false)
         isOpen = true
         isPanelShown = true
         isHoldMode = false
@@ -419,10 +465,13 @@ final class WorkspaceSwitcherController: ObservableObject {
         pointerMovedSinceOpen = false
         gesture.enterStickySearchDirectly()
         query = ""
-        rebuildList(preserveSelection: false)
+        allItems = sessionItems
+        filteredItems = sessionItems
+        selectedIndex = sessionSelectedIndex
         keyboardScrollToken &+= 1
         eventTap.setPanelState(open: true, holdMode: false)
         panelController?.show(activateForTyping: true)
+        scheduleWindowSnapshotRefresh(debounceSeconds: 0)
         refreshEnabledBrowsers()
     }
 
@@ -432,16 +481,8 @@ final class WorkspaceSwitcherController: ObservableObject {
         if isNewSession {
             activeGeneration = generation
             activeModifier = modifier
-            sampleCurrentFocus()
-            isSearchActive = false
-            hoveredIndex = nil
-            openPointerLocation = NSEvent.mouseLocation
-            pointerMovedSinceOpen = false
-            query = ""
-            rebuildList(preserveSelection: false)
-            if reverse && filteredItems.count > 1 {
-                selectedIndex = filteredItems.count - 1
-            }
+            // 盲按快路径：零同步 CGWindowList/AX IPC，零 @Published 触发
+            prepareSessionFast(reverse: reverse)
         }
 
         let alreadyReleased = eventTap.isGenerationReleased(generation, modifier: modifier)
@@ -455,14 +496,14 @@ final class WorkspaceSwitcherController: ObservableObject {
         case .commitImmediate:
             panelRevealWorkItem?.cancel()
             panelRevealWorkItem = nil
-            commitSelection(at: selectedIndex)
+            commitSelection(at: sessionSelectedIndex)
 
         case .prepareAndArmPanel:
             isOpen = true
             isPanelShown = false
             isHoldMode = true
             eventTap.setPanelState(open: true, holdMode: true)
-            refreshEnabledBrowsers()
+            // 盲按 120ms 缓冲期内绝不触发浏览器刷新，避免阻塞紧随其后的切标签快道
             schedulePanelReveal(for: generation, modifier: modifier)
 
         case .step(let delta):
@@ -494,7 +535,7 @@ final class WorkspaceSwitcherController: ObservableObject {
                 guard let self, self.activeGeneration == generation, self.isOpen, self.isHoldMode else { return }
                 if self.eventTap.isGenerationReleased(generation, modifier: modifier) {
                     self.gesture.reset()
-                    self.commitSelection(at: self.selectedIndex)
+                    self.commitSelection(at: self.sessionSelectedIndex)
                     return
                 }
                 let action = self.gesture.onPanelGraceElapsed(at: ProcessInfo.processInfo.systemUptime)
@@ -507,12 +548,21 @@ final class WorkspaceSwitcherController: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + gesture.panelDelaySeconds, execute: work)
     }
 
-    private func revealPanelNow() {
+    func revealPanelNow() {
         isPanelShown = true
+        isSearchActive = false
+        hoveredIndex = nil
         openPointerLocation = NSEvent.mouseLocation
         pointerMovedSinceOpen = false
+        if !query.isEmpty { query = "" }
+        allItems = sessionItems
+        filteredItems = sessionItems
+        selectedIndex = sessionSelectedIndex
         keyboardScrollToken &+= 1
         panelController?.show(activateForTyping: false)
+        // 仅在真正展开面板后才异步刷新后台窗口与浏览器标签缓存
+        scheduleWindowSnapshotRefresh(debounceSeconds: 0)
+        refreshEnabledBrowsers()
     }
 
     func handleModifierReleased(generation: UInt64) {
@@ -530,6 +580,7 @@ final class WorkspaceSwitcherController: ObservableObject {
         guard !filteredItems.isEmpty else { return }
         let count = filteredItems.count
         selectedIndex = (selectedIndex + delta + count) % count
+        sessionSelectedIndex = selectedIndex
         hoveredIndex = nil
         keyboardScrollToken &+= 1
     }
@@ -559,9 +610,18 @@ final class WorkspaceSwitcherController: ObservableObject {
         panelRevealWorkItem?.cancel()
         panelRevealWorkItem = nil
         _ = gesture.onTypeToSearch(initialText)
+        let wasShown = isPanelShown
         isHoldMode = false
         isSearchActive = true
         isPanelShown = true
+        if !wasShown {
+            allItems = sessionItems
+            filteredItems = sessionItems
+            selectedIndex = sessionSelectedIndex
+            panelController?.show(activateForTyping: true)
+            scheduleWindowSnapshotRefresh(debounceSeconds: 0)
+            refreshEnabledBrowsers()
+        }
         if !initialText.isEmpty {
             query += initialText
         }
@@ -572,27 +632,64 @@ final class WorkspaceSwitcherController: ObservableObject {
     func commitSelection(at index: Int? = nil) {
         panelRevealWorkItem?.cancel()
         panelRevealWorkItem = nil
-        let targetIndex = index ?? selectedIndex
-        guard targetIndex >= 0, targetIndex < filteredItems.count else {
+
+        let wasPanelShown = isPanelShown
+        let wasSearchActive = isSearchActive
+        let sourceItems = wasPanelShown ? filteredItems : sessionItems
+        let targetIndex = index ?? (wasPanelShown ? selectedIndex : sessionSelectedIndex)
+        guard targetIndex >= 0, targetIndex < sourceItems.count else {
             close()
             return
         }
-        let item = filteredItems[targetIndex]
-        let wasPanelShown = isPanelShown
-        let wasSearchActive = isSearchActive
-        let leavingItem = filteredItems.first
-        close()
+        let item = sourceItems[targetIndex]
+        let leavingItem = sourceItems.first
 
-        let trackAction: String
-        if wasSearchActive {
-            trackAction = "switcher.search_commit"
-        } else if wasPanelShown {
-            trackAction = "switcher.panel_commit"
-        } else {
-            trackAction = "switcher.quick_tap"
+        // 第一步：先切窗/乐观置顶（最关键路径，零额外开销！）
+        switch item.kind {
+        case let .window(pid, windowNumber, _, _, title, _, _):
+            axController.focusWindow(
+                pid: pid,
+                windowNumber: windowNumber,
+                title: title,
+                cachedElement: cachedAXByID[item.id]
+            )
+        case let .chromeTab(windowID, tabIndex, title, url, _, _, browser):
+            let key = "\(browser.rawValue):\(windowID):\(url)"
+            let optimistic = !WindowWorkspaceExtension.disableSystemHooksForTesting
+            if optimistic {
+                WindowAXController.activateBrowserWindowReliably(
+                    bundleID: browser.bundleID,
+                    preferredTitle: title
+                )
+            }
+            if !browserBridge.isLikelyAlreadyActive(browser: browser, windowID: windowID, tabKey: key) {
+                browserBridge.activateTab(
+                    browser: browser,
+                    windowID: windowID,
+                    tabIndex: tabIndex,
+                    tabURL: url,
+                    tabTitle: title,
+                    alreadyOptimisticallyActivated: optimistic
+                ) { [weak self] _ in
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                        Task { @MainActor [weak self] in
+                            guard let self, self.settings.isBrowserEnabled(browser) else { return }
+                            self.browserBridge.refresh(for: browser) { [weak self] _, activeKey, status in
+                                Task { @MainActor [weak self] in
+                                    guard let self else { return }
+                                    self.browserStatuses[browser] = status
+                                    if let activeKey {
+                                        self.lastTrackedBrowserTabKeys[browser] = activeKey
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
-        usageTracker?.track(trackAction, surface: "switcher")
 
+        // 第二步：更新 MRU 状态并收尾会话（无面板态零 @Published 触碰）
         let now = Date().timeIntervalSinceReferenceDate
         if let leaving = leavingItem, leaving.id != item.id {
             switch leaving.kind {
@@ -609,68 +706,73 @@ final class WorkspaceSwitcherController: ObservableObject {
         }
         lastCommitAt = now
         switch item.kind {
-        case let .window(pid, windowNumber, _, _, title, _, _):
+        case let .window(pid, _, bundleID, _, _, _, _):
             mruTracker.recordWindowFocus(key: item.id, at: now)
             lastTrackedWindowKey = item.id
+            lastTrackedWindowPID = pid
             lastCommittedKey = item.id
-            axController.focusWindow(pid: pid, windowNumber: windowNumber, title: title)
-            chronicleBus?.emit(ChronicleIncomingEvent(
-                domain: "attention",
-                kind: "switcher_jump",
-                appBundle: "com.kojyufu.mokuku",
-                appName: "切窗不迷路！",
-                title: title
-            ))
-        case let .chromeTab(windowID, tabIndex, title, url, _, _, browser):
+            lastCommittedBundleID = bundleID
+        case let .chromeTab(windowID, _, _, url, _, _, browser):
             let key = "\(browser.rawValue):\(windowID):\(url)"
             mruTracker.recordChromeTabFocus(key: key, at: now)
             lastTrackedBrowserTabKeys[browser] = key
             lastCommittedKey = key
-            browserBridge.activateTab(
-                browser: browser,
-                windowID: windowID,
-                tabIndex: tabIndex,
-                tabURL: url,
-                tabTitle: title
-            ) { [weak self] _ in
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-                    Task { @MainActor in
-                        guard let self, self.settings.isBrowserEnabled(browser) else { return }
-                        self.browserBridge.refresh(for: browser) { [weak self] _, activeKey, status in
-                            Task { @MainActor in
-                                guard let self else { return }
-                                self.browserStatuses[browser] = status
-                                if let activeKey {
-                                    self.lastTrackedBrowserTabKeys[browser] = activeKey
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            chronicleBus?.emit(ChronicleIncomingEvent(
-                domain: "attention",
-                kind: "switcher_jump",
-                appBundle: browser.bundleID,
-                appName: "\(browser.displayName) Tab",
-                title: item.title
-            ))
+            lastCommittedBundleID = browser.bundleID
         }
+
+        if wasPanelShown {
+            close()
+        } else {
+            isOpen = false
+            isPanelShown = false
+            isHoldMode = false
+            isSearchActive = false
+            sessionItems = []
+            sessionSelectedIndex = 0
+            gesture.reset()
+            eventTap.setPanelState(open: false, holdMode: false)
+        }
+
+        // 第三步：异步记账与延迟刷新窗口快照
+        let trackAction: String
+        if wasSearchActive {
+            trackAction = "switcher.search_commit"
+        } else if wasPanelShown {
+            trackAction = "switcher.panel_commit"
+        } else {
+            trackAction = "switcher.quick_tap"
+        }
+        usageTracker?.track(trackAction, surface: "switcher")
+        chronicleBus?.emit(ChronicleIncomingEvent(
+            domain: "attention",
+            kind: "switcher_jump",
+            appBundle: item.bundleID.isEmpty ? "com.kojyufu.mokuku" : item.bundleID,
+            appName: item.isChromeTab ? item.subtitle : "切窗不迷路！",
+            title: item.title
+        ))
+        scheduleWindowSnapshotRefresh(debounceSeconds: 0.2)
     }
 
     func close() {
         panelRevealWorkItem?.cancel()
         panelRevealWorkItem = nil
+        let hadPanel = isPanelShown
         isOpen = false
         isPanelShown = false
         isHoldMode = false
         isSearchActive = false
         hoveredIndex = nil
         pointerMovedSinceOpen = false
-        query = ""
+        sessionItems = []
+        sessionSelectedIndex = 0
+        if hadPanel || !query.isEmpty {
+            query = ""
+        }
         gesture.reset()
         eventTap.setPanelState(open: false, holdMode: false)
-        panelController?.hide()
+        if hadPanel {
+            panelController?.hide()
+        }
     }
 
     private func bindEventTap() {
@@ -704,6 +806,7 @@ final class WorkspaceSwitcherController: ObservableObject {
     private func handleWorkspaceObservation(_ obs: WorkspaceObservation) {
         guard !WindowWorkspaceExtension.disableSystemHooksForTesting, settings.switcherEnabled else { return }
         sampleCurrentFocus()
+        scheduleWindowSnapshotRefresh(debounceSeconds: 0.12)
         if let bundleID = obs.signal.bundleID,
            let browser = SupportedBrowser.allCases.first(where: { $0.bundleID == bundleID }),
            settings.isBrowserEnabled(browser) {
@@ -711,7 +814,7 @@ final class WorkspaceSwitcherController: ObservableObject {
             if now - (lastBrowserRefreshAt[browser] ?? 0) >= 0.3 {
                 lastBrowserRefreshAt[browser] = now
                 browserBridge.refresh(for: browser) { [weak self] _, activeKey, status in
-                    Task { @MainActor in
+                    Task { @MainActor [weak self] in
                         guard let self else { return }
                         self.browserStatuses[browser] = status
                         if let activeKey, activeKey != self.lastTrackedBrowserTabKeys[browser] {
@@ -726,6 +829,7 @@ final class WorkspaceSwitcherController: ObservableObject {
 
     private func handleAppActivated(_ notification: Notification) {
         sampleCurrentFocus()
+        scheduleWindowSnapshotRefresh(debounceSeconds: 0.06)
         guard let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
               let bundleID = app.bundleIdentifier,
               let browser = SupportedBrowser.allCases.first(where: { $0.bundleID == bundleID }),
@@ -735,7 +839,7 @@ final class WorkspaceSwitcherController: ObservableObject {
         let now = Date().timeIntervalSinceReferenceDate
         lastBrowserRefreshAt[browser] = now
         browserBridge.refresh(for: browser) { [weak self] _, activeKey, status in
-            Task { @MainActor in
+            Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.browserStatuses[browser] = status
                 if let activeKey, activeKey != self.lastTrackedBrowserTabKeys[browser] {
@@ -758,6 +862,7 @@ final class WorkspaceSwitcherController: ObservableObject {
         if let winKey = axController.currentFocusedWindowKey(), winKey != lastTrackedWindowKey {
             if !withinCommitGrace || winKey == lastCommittedKey {
                 lastTrackedWindowKey = winKey
+                lastTrackedWindowPID = front.processIdentifier
                 mruTracker.recordWindowFocus(key: winKey, at: now)
             }
         }
@@ -768,7 +873,7 @@ final class WorkspaceSwitcherController: ObservableObject {
             if now - (lastBrowserRefreshAt[browser] ?? 0) >= 0.3 {
                 lastBrowserRefreshAt[browser] = now
                 browserBridge.refresh(for: browser) { [weak self] _, activeKey, status in
-                    Task { @MainActor in
+                    Task { @MainActor [weak self] in
                         guard let self else { return }
                         self.browserStatuses[browser] = status
                         if let activeKey, activeKey != self.lastTrackedBrowserTabKeys[browser] {
@@ -781,8 +886,67 @@ final class WorkspaceSwitcherController: ObservableObject {
         }
     }
 
-    private func rebuildList(preserveSelection: Bool) {
-        let windows = axController.enumerateWindows()
+    private func scheduleWindowSnapshotRefresh(debounceSeconds: Double) {
+        guard !WindowWorkspaceExtension.disableSystemHooksForTesting else { return }
+        windowScanWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.performBackgroundWindowScan()
+            }
+        }
+        windowScanWorkItem = work
+        if debounceSeconds <= 0 {
+            performBackgroundWindowScan()
+        } else {
+            DispatchQueue.main.asyncAfter(deadline: .now() + debounceSeconds, execute: work)
+        }
+    }
+
+    private func performBackgroundWindowScan() {
+        guard !WindowWorkspaceExtension.disableSystemHooksForTesting else { return }
+        if windowScanInFlight {
+            pendingWindowScan = true
+            return
+        }
+        windowScanInFlight = true
+        pendingWindowScan = false
+        let displays = WindowAXController.currentDisplays()
+        let myPID = ProcessInfo.processInfo.processIdentifier
+        windowScanQueue.async { [weak self] in
+            let snap = WindowAXController.scanWindowsSnapshot(displays: displays, myPID: myPID)
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.cachedWindows = snap.items
+                self.cachedAXByID = snap.axByID
+                self.windowScanInFlight = false
+                if self.isPanelShown {
+                    self.rebuildList(preserveSelection: true)
+                }
+                if self.pendingWindowScan {
+                    self.pendingWindowScan = false
+                    self.performBackgroundWindowScan()
+                }
+            }
+        }
+    }
+
+    /// 盲按快路径：100% 纯内存构建 `sessionItems` / `sessionSelectedIndex`，零同步 IPC、零 @Published 更新
+    private func prepareSessionFast(reverse: Bool) {
+        let windows: [SwitcherItem]
+        if !cachedWindows.isEmpty {
+            windows = cachedWindows
+        } else if !WindowWorkspaceExtension.disableSystemHooksForTesting {
+            let snap = WindowAXController.scanWindowsSnapshot(
+                displays: WindowAXController.currentDisplays(),
+                myPID: ProcessInfo.processInfo.processIdentifier
+            )
+            cachedWindows = snap.items
+            cachedAXByID = snap.axByID
+            windows = snap.items
+        } else {
+            windows = []
+        }
+
         let enabled = settings.enabledBrowsers
         let tabs = enabled.isEmpty ? [] : browserBridge.cachedTabs
         var activeTabs: [SupportedBrowser: String] = [:]
@@ -791,10 +955,31 @@ final class WorkspaceSwitcherController: ObservableObject {
                 activeTabs[browser] = key
             }
         }
-        let activeWindowKey = axController.currentFocusedWindowKey() ?? lastTrackedWindowKey
-        let frontBundleID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
 
-        allItems = mruTracker.buildOrderedItems(
+        let now = Date().timeIntervalSinceReferenceDate
+        let front = NSWorkspace.shared.frontmostApplication
+        let activeWindowKey: String?
+        let frontBundleID: String?
+        if (now - lastCommitAt) < 0.15, let committedKey = lastCommittedKey {
+            activeWindowKey = committedKey
+            frontBundleID = lastCommittedBundleID ?? front?.bundleIdentifier
+        } else if let front, front.processIdentifier != ProcessInfo.processInfo.processIdentifier {
+            frontBundleID = front.bundleIdentifier
+            if lastTrackedWindowPID == front.processIdentifier, let key = lastTrackedWindowKey {
+                activeWindowKey = key
+            } else {
+                let frontPID = front.processIdentifier
+                activeWindowKey = windows.first(where: {
+                    if case .window(let pid, _, _, _, _, _, _) = $0.kind { return pid == frontPID }
+                    return false
+                })?.id ?? lastTrackedWindowKey
+            }
+        } else {
+            activeWindowKey = lastTrackedWindowKey
+            frontBundleID = lastCommittedBundleID
+        }
+
+        let ordered = mruTracker.buildOrderedItems(
             windows: windows,
             browserTabs: tabs,
             enabledBrowsers: enabled,
@@ -802,6 +987,19 @@ final class WorkspaceSwitcherController: ObservableObject {
             activeBrowserTabKeys: activeTabs,
             activeAppBundleID: frontBundleID
         )
+        sessionItems = ordered
+        if ordered.isEmpty {
+            sessionSelectedIndex = 0
+        } else if reverse && ordered.count > 1 {
+            sessionSelectedIndex = ordered.count - 1
+        } else {
+            sessionSelectedIndex = SwitcherMRUTracker.initialSelectionIndex(itemCount: ordered.count)
+        }
+    }
+
+    private func rebuildList(preserveSelection: Bool) {
+        prepareSessionFast(reverse: false)
+        allItems = sessionItems
         applyFilter(resetSelection: !preserveSelection)
     }
 

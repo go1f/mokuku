@@ -319,9 +319,16 @@ final class WindowAXController {
     }
 
     func enumerateWindows() -> [SwitcherItem] {
-        let myPID = ProcessInfo.processInfo.processIdentifier
-        let displays = Self.currentDisplays()
+        Self.scanWindowsSnapshot(
+            displays: Self.currentDisplays(),
+            myPID: ProcessInfo.processInfo.processIdentifier
+        ).items
+    }
 
+    nonisolated static func scanWindowsSnapshot(
+        displays: [DisplayGeometry],
+        myPID: pid_t
+    ) -> (items: [SwitcherItem], axByID: [String: AXUIElement]) {
         // 优先用 .optionOnScreenOnly 为当前屏幕可见窗口赋予真实 Z-order（0 ..< N）
         let onScreenList = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
         var zOrderByWindowID: [UInt32: Int] = [:]
@@ -357,7 +364,7 @@ final class WindowAXController {
         }
 
         // 无辅助功能权限时降级为 CGWindowList 可见窗口。
-        guard Self.isAccessibilityTrusted else {
+        guard AXIsProcessTrusted() else {
             var fallback: [(item: SwitcherItem, order: Int)] = []
             for (idx, info) in cgList.enumerated() {
                 guard (info[kCGWindowLayer as String] as? NSNumber)?.intValue == 0,
@@ -391,95 +398,138 @@ final class WindowAXController {
                 )
                 fallback.append((item, zOrderByWindowID[wid] ?? (10_000 + idx)))
             }
-            return fallback.sorted { $0.order < $1.order }.map(\.item)
+            return (fallback.sorted { $0.order < $1.order }.map(\.item), [:])
         }
 
-        let regularApps = NSWorkspace.shared.runningApplications.filter {
-            !$0.isTerminated && $0.activationPolicy == .regular && $0.processIdentifier != myPID
+        let appTargets: [(pid: pid_t, appName: String, bundleID: String)] = NSWorkspace.shared.runningApplications
+            .filter { !$0.isTerminated && $0.activationPolicy == .regular && $0.processIdentifier != myPID }
+            .map { ($0.processIdentifier, $0.localizedName ?? "应用", $0.bundleIdentifier ?? "") }
+
+        let lock = NSLock()
+        var collected: [(item: SwitcherItem, element: AXUIElement, order: Int)] = []
+        let zOrders = zOrderByWindowID
+        let boundsMap = boundsByWindowID
+
+        func copyString(_ attr: String, on el: AXUIElement) -> String? {
+            var v: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(el, attr as CFString, &v) == .success else { return nil }
+            return v as? String
+        }
+        func copyBool(_ attr: String, on el: AXUIElement) -> Bool? {
+            var v: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(el, attr as CFString, &v) == .success else { return nil }
+            return v as? Bool
+        }
+        func copyFrame(on el: AXUIElement) -> ScreenRect? {
+            var posRef: CFTypeRef?
+            var sizeRef: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(el, kAXPositionAttribute as CFString, &posRef) == .success,
+                  AXUIElementCopyAttributeValue(el, kAXSizeAttribute as CFString, &sizeRef) == .success,
+                  let posRef, let sizeRef,
+                  CFGetTypeID(posRef) == AXValueGetTypeID(),
+                  CFGetTypeID(sizeRef) == AXValueGetTypeID() else { return nil }
+            var point = CGPoint.zero
+            var size = CGSize.zero
+            guard AXValueGetValue(posRef as! AXValue, .cgPoint, &point),
+                  AXValueGetValue(sizeRef as! AXValue, .cgSize, &size) else { return nil }
+            return ScreenRect(x: point.x, y: point.y, width: size.width, height: size.height)
         }
 
-        var collected: [(item: SwitcherItem, order: Int)] = []
-        var fallbackOrder = 20_000
-
-        for app in regularApps {
-            let pid = app.processIdentifier
-            let appName = app.localizedName ?? "应用"
-            let bundleID = app.bundleIdentifier ?? ""
-            let appEl = AXUIElementCreateApplication(pid)
-            AXUIElementSetMessagingTimeout(appEl, 0.1)
+        // 并发跨进程扫描各应用窗口，避免单个慢应用串行拖慢整个快照
+        DispatchQueue.concurrentPerform(iterations: appTargets.count) { appIdx in
+            let target = appTargets[appIdx]
+            let appEl = AXUIElementCreateApplication(target.pid)
+            AXUIElementSetMessagingTimeout(appEl, 0.06)
 
             var rawWindows: CFTypeRef?
             guard AXUIElementCopyAttributeValue(appEl, kAXWindowsAttribute as CFString, &rawWindows) == .success,
-                  let windows = rawWindows as? [AXUIElement] else { continue }
+                  let windows = rawWindows as? [AXUIElement] else { return }
 
-            for win in windows {
-                AXUIElementSetMessagingTimeout(win, 0.08)
-                let subrole = axStringAttribute(kAXSubroleAttribute, on: win) ?? ""
+            var localEntries: [(item: SwitcherItem, element: AXUIElement, order: Int)] = []
+            for (winIdx, win) in windows.enumerated() {
+                AXUIElementSetMessagingTimeout(win, 0.05)
+                let subrole = copyString(kAXSubroleAttribute, on: win) ?? ""
                 if !subrole.isEmpty && subrole != (kAXStandardWindowSubrole as String) && subrole != (kAXDialogSubrole as String) {
                     continue
                 }
-                let frame = axFrame(of: win)
-                let isMinimized = axBoolAttribute(kAXMinimizedAttribute, on: win) ?? false
+                let frame = copyFrame(on: win)
+                let isMinimized = copyBool(kAXMinimizedAttribute, on: win) ?? false
                 if !isMinimized, let frame, (frame.width < 60 || frame.height < 40) {
                     continue
                 }
-                let rawTitle = (axTitle(of: win) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                let title = rawTitle.isEmpty ? appName : rawTitle
+                let rawTitle = (copyString(kAXTitleAttribute, on: win) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let title = rawTitle.isEmpty ? target.appName : rawTitle
                 let wid = axWindowNumber(for: win) ?? 0
-                let itemID = Self.windowItemID(pid: pid, window: win, appName: appName)
-                let rect = (wid != 0 ? boundsByWindowID[wid] : nil) ?? frame
+                let itemID = wid != 0 ? "win:\(target.pid):\(wid)" : "win:\(target.pid):\(title)"
+                let rect = (wid != 0 ? boundsMap[wid] : nil) ?? frame
                 let displayName = rect.flatMap { WindowTilingMath.displayContaining($0, in: displays)?.name } ?? ""
-                let order = wid != 0 ? (zOrderByWindowID[wid] ?? fallbackOrder) : fallbackOrder
-                fallbackOrder += 1
+                let order = wid != 0 ? (zOrders[wid] ?? (20_000 + appIdx * 100 + winIdx)) : (20_000 + appIdx * 100 + winIdx)
 
-                let subtitle = isMinimized ? "\(appName) · 已最小化" : appName
+                let subtitle = isMinimized ? "\(target.appName) · 已最小化" : target.appName
                 let item = SwitcherItem(
                     id: itemID,
                     title: title,
                     subtitle: subtitle,
-                    appName: appName,
-                    bundleID: bundleID,
+                    appName: target.appName,
+                    bundleID: target.bundleID,
                     displayName: displayName,
                     kind: .window(
-                        pid: pid,
+                        pid: target.pid,
                         windowNumber: wid,
-                        bundleID: bundleID,
-                        appName: appName,
+                        bundleID: target.bundleID,
+                        appName: target.appName,
                         title: title,
                         displayName: displayName,
                         isMinimized: isMinimized
                     )
                 )
-                collected.append((item, order))
+                localEntries.append((item, win, order))
+            }
+
+            if !localEntries.isEmpty {
+                lock.lock()
+                collected.append(contentsOf: localEntries)
+                lock.unlock()
             }
         }
 
         // 去重（防止极少数应用 AX 返回重复引用）
         var seen = Set<String>()
-        return collected
-            .sorted { $0.order < $1.order }
-            .compactMap { entry in
-                guard seen.insert(entry.item.id).inserted else { return nil }
-                return entry.item
-            }
+        var items: [SwitcherItem] = []
+        var axByID: [String: AXUIElement] = [:]
+        for entry in collected.sorted(by: { $0.order < $1.order }) {
+            guard seen.insert(entry.item.id).inserted else { continue }
+            items.append(entry.item)
+            axByID[entry.item.id] = entry.element
+        }
+        return (items, axByID)
     }
 
-    func focusWindow(pid: Int32, windowNumber: UInt32, title: String) {
+    func focusWindow(pid: Int32, windowNumber: UInt32, title: String, cachedElement: AXUIElement? = nil) {
         guard let app = NSRunningApplication(processIdentifier: pid), !app.isTerminated else { return }
 
         var targetWindow: AXUIElement?
         if Self.isAccessibilityTrusted {
-            let appEl = AXUIElementCreateApplication(pid)
-            AXUIElementSetMessagingTimeout(appEl, 0.2)
-            var rawWindows: CFTypeRef?
-            if AXUIElementCopyAttributeValue(appEl, kAXWindowsAttribute as CFString, &rawWindows) == .success,
-               let windows = rawWindows as? [AXUIElement] {
-                targetWindow = windows.first { win in
-                    if windowNumber != 0, axWindowNumber(for: win) == windowNumber { return true }
-                    return false
-                } ?? windows.first { win in
-                    let t = (axTitle(of: win) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                    return !title.isEmpty && t == title
+            // 快路径：直接复用后台快照里的 AXUIElement，跳过昂贵的 kAXWindowsAttribute 枚举
+            if let cachedElement {
+                AXUIElementSetMessagingTimeout(cachedElement, 0.1)
+                if windowNumber == 0 || axWindowNumber(for: cachedElement) == windowNumber {
+                    targetWindow = cachedElement
+                }
+            }
+            if targetWindow == nil {
+                let appEl = AXUIElementCreateApplication(pid)
+                AXUIElementSetMessagingTimeout(appEl, 0.2)
+                var rawWindows: CFTypeRef?
+                if AXUIElementCopyAttributeValue(appEl, kAXWindowsAttribute as CFString, &rawWindows) == .success,
+                   let windows = rawWindows as? [AXUIElement] {
+                    targetWindow = windows.first { win in
+                        if windowNumber != 0, axWindowNumber(for: win) == windowNumber { return true }
+                        return false
+                    } ?? windows.first { win in
+                        let t = (axTitle(of: win) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                        return !title.isEmpty && t == title
+                    }
                 }
             }
         }

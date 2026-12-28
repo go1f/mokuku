@@ -33,11 +33,28 @@ typealias ChromeTabBridge = BrowserTabBridge
 ///   若已被拒绝或需要人工勾选，自动打开「系统设置 → 隐私与安全性 → 自动化」；
 /// - 严格遵守测试开关：测试模式下永不调用 AppleScript 或弹窗。
 final class BrowserTabBridge: @unchecked Sendable {
-    private let queue = DispatchQueue(label: "com.kojyufu.mokuku.browser-tabs", qos: .userInitiated)
+    // 双队列彻底隔离：切标签走 .userInteractive 专属快道，绝不被后台 refresh 阻塞
+    private let activateQueue = DispatchQueue(label: "com.kojyufu.mokuku.browser-activate", qos: .userInteractive)
+    private let refreshQueue = DispatchQueue(label: "com.kojyufu.mokuku.browser-refresh", qos: .utility)
     private let lock = NSLock()
     private var _tabsByBrowser: [SupportedBrowser: [BrowserTabRecord]] = [:]
     private var _activeKeyByBrowser: [SupportedBrowser: String] = [:]
     private var _statusByBrowser: [SupportedBrowser: BrowserAutomationStatus] = [:]
+
+    func warmUpScriptingRuntime() {
+        guard !WindowWorkspaceExtension.disableSystemHooksForTesting else { return }
+        refreshQueue.async {
+            _ = NSAppleScript(source: "return 1")?.compileAndReturnError(nil)
+        }
+    }
+
+    func isLikelyAlreadyActive(browser: SupportedBrowser, windowID: Int, tabKey: String) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard _activeKeyByBrowser[browser] == tabKey, let tabs = _tabsByBrowser[browser] else { return false }
+        let windowIDs = Set(tabs.map(\.windowID))
+        return windowIDs.count == 1 && windowIDs.contains(windowID)
+    }
 
     var cachedTabs: [BrowserTabRecord] {
         lock.lock()
@@ -154,7 +171,7 @@ final class BrowserTabBridge: @unchecked Sendable {
             return
         }
 
-        queue.async { [weak self] in
+        refreshQueue.async { [weak self] in
             guard let self else { return }
             let targetDesc = NSAppleEventDescriptor(bundleIdentifier: browser.bundleID)
             var aeStatus: OSStatus = noErr
@@ -269,7 +286,7 @@ final class BrowserTabBridge: @unchecked Sendable {
             return
         }
 
-        queue.async { [weak self] in
+        refreshQueue.async { [weak self] in
             guard let self else { return }
             // 后台静默预检：未授权时绝不突兀弹出系统确认框
             let targetDesc = NSAppleEventDescriptor(bundleIdentifier: browser.bundleID)
@@ -332,6 +349,7 @@ final class BrowserTabBridge: @unchecked Sendable {
         tabIndex: Int,
         tabURL: String = "",
         tabTitle: String = "",
+        alreadyOptimisticallyActivated: Bool = false,
         completion: (@Sendable (Bool) -> Void)? = nil
     ) {
         if WindowWorkspaceExtension.disableSystemHooksForTesting {
@@ -343,7 +361,7 @@ final class BrowserTabBridge: @unchecked Sendable {
             return
         }
 
-        queue.async {
+        activateQueue.async {
             let scriptSource = Self.activateTabScript(
                 for: browser,
                 windowID: windowID,
@@ -357,10 +375,15 @@ final class BrowserTabBridge: @unchecked Sendable {
             let matchedTitle = ok ? String(reply.dropFirst(3)).trimmingCharacters(in: .whitespacesAndNewlines) : ""
             let preferredTitle = matchedTitle.isEmpty ? tabTitle : matchedTitle
             Task { @MainActor in
-                WindowAXController.activateBrowserWindowReliably(
-                    bundleID: browser.bundleID,
-                    preferredTitle: preferredTitle
-                )
+                let isFront = NSRunningApplication.runningApplications(withBundleIdentifier: browser.bundleID)
+                    .contains(where: { $0.isActive })
+                let needsRaise = !alreadyOptimisticallyActivated || !isFront || (ok && !matchedTitle.isEmpty && matchedTitle != tabTitle)
+                if needsRaise {
+                    WindowAXController.activateBrowserWindowReliably(
+                        bundleID: browser.bundleID,
+                        preferredTitle: preferredTitle
+                    )
+                }
             }
             completion?(ok)
         }

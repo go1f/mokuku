@@ -701,6 +701,18 @@ enum CompanionHostChecks {
         let wsInstance = WindowWorkspaceExtension(defaults: defaults, openSettings: {})
         wsInstance.start()
         defer { wsInstance.stop() }
+        // 核验盲按快路径：未展开面板时零 @Published 污染，仅在 revealPanelNow 时同步给 UI
+        let winA = SwitcherItem(id: "win:101:1", title: "Window A", subtitle: "AppA", appName: "AppA", bundleID: "com.test.a", displayName: "", kind: .window(pid: 101, windowNumber: 1, bundleID: "com.test.a", appName: "AppA", title: "Window A", displayName: "", isMinimized: false))
+        let winB = SwitcherItem(id: "win:102:2", title: "Window B", subtitle: "AppB", appName: "AppB", bundleID: "com.test.b", displayName: "", kind: .window(pid: 102, windowNumber: 2, bundleID: "com.test.b", appName: "AppB", title: "Window B", displayName: "", isMinimized: false))
+        wsInstance.switcher.injectCachedWindowsForCheck([winA, winB])
+        wsInstance.switcher.prepareSessionForCheck(reverse: false)
+        try require(!wsInstance.switcher.isPanelShownForCheck, "Panel must remain hidden during quick-tap preparation")
+        try require(wsInstance.switcher.sessionItemIDsForCheck == ["win:101:1", "win:102:2"], "Session items should populate directly from cache")
+        try require(wsInstance.switcher.sessionSelectedIndexForCheck == 1, "Initial quick-tap selection should target MRU index 1")
+        try require(wsInstance.switcher.filteredItems.isEmpty, "Quick-tap session preparation must not touch @Published filteredItems")
+        wsInstance.switcher.revealPanelNow()
+        try require(wsInstance.switcher.isPanelShownForCheck && wsInstance.switcher.filteredItems.map(\.id) == ["win:101:1", "win:102:2"], "revealPanelNow must publish session items to UI")
+        wsInstance.switcher.close()
         let wsConfigView = NSHostingView(rootView: WindowWorkspaceSettingsView(ext: wsInstance))
         wsConfigView.frame = NSRect(x: 0, y: 0, width: 520, height: 600)
         wsConfigView.layoutSubtreeIfNeeded()
