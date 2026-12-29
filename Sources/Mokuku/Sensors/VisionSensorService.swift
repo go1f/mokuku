@@ -13,6 +13,7 @@ struct VisionConsumerRequest: Equatable, Sendable {
     var needsPreviewImage: Bool
     var needsFaceLandmarks: Bool
     var allowPermissionPrompt: Bool
+    var forceHighCadence: Bool
 
     init(
         id: String,
@@ -22,7 +23,8 @@ struct VisionConsumerRequest: Equatable, Sendable {
         needsOral: Bool = false,
         needsPreviewImage: Bool = false,
         needsFaceLandmarks: Bool = false,
-        allowPermissionPrompt: Bool = true
+        allowPermissionPrompt: Bool = true,
+        forceHighCadence: Bool = false
     ) {
         self.id = id
         self.backend = backend
@@ -32,6 +34,7 @@ struct VisionConsumerRequest: Equatable, Sendable {
         self.needsPreviewImage = needsPreviewImage
         self.needsFaceLandmarks = needsFaceLandmarks
         self.allowPermissionPrompt = allowPermissionPrompt
+        self.forceHighCadence = forceHighCadence
     }
 }
 
@@ -43,6 +46,7 @@ struct MergedVisionConfig: Equatable, Sendable {
     let needsPreviewImage: Bool
     let needsFaceLandmarks: Bool
     let allowPermissionPrompt: Bool
+    let forceHighCadence: Bool
 }
 
 @MainActor
@@ -155,7 +159,8 @@ final class VisionSensorService: ObservableObject {
             needsOral: requests.contains(where: \.needsOral),
             needsPreviewImage: requests.contains(where: \.needsPreviewImage),
             needsFaceLandmarks: requests.contains(where: \.needsFaceLandmarks),
-            allowPermissionPrompt: requests.contains(where: \.allowPermissionPrompt)
+            allowPermissionPrompt: requests.contains(where: \.allowPermissionPrompt),
+            forceHighCadence: requests.contains(where: \.forceHighCadence)
         )
     }
 
@@ -175,7 +180,12 @@ final class VisionSensorService: ObservableObject {
             return
         }
 
-        camera.configureAnalysis(tuning: merged.tuning, hands: merged.needsHands, oral: merged.needsOral)
+        camera.configureAnalysis(
+            tuning: merged.tuning,
+            hands: merged.needsHands,
+            oral: merged.needsOral,
+            forceHighCadence: merged.forceHighCadence
+        )
         camera.setRendering(image: merged.needsPreviewImage, faceLandmarks: merged.needsFaceLandmarks)
 
         if !cameraRunning || runningBackend != merged.backend {

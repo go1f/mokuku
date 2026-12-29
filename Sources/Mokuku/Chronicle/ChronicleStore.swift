@@ -610,10 +610,11 @@ actor ChronicleStore {
                 case "body":
                     if kind == "body_state" {
                         postureSamples += 1
-                        if let v = meta?["seatedRatio"] as? Double { seatedSum += v }
-                        if let v = meta?["strainSeconds"] as? Double { strainSec += v }
-                        if let v = meta?["rollMedianDeg"] as? Double { rolls.append(v) }
-                        if let v = meta?["shoulderMedianDeg"] as? Double { shoulders.append(v) }
+                        let legacy = ChronicleDigestBuilder.parseLegacyBodyMetrics(from: bodyText)
+                        if let v = (meta?["seatedRatio"] as? NSNumber)?.doubleValue { seatedSum += v }
+                        if let v = (meta?["strainSeconds"] as? NSNumber)?.doubleValue ?? legacy.strainSeconds { strainSec += v }
+                        if let v = (meta?["rollMedianDeg"] as? NSNumber)?.doubleValue ?? legacy.roll { rolls.append(v) }
+                        if let v = (meta?["shoulderMedianDeg"] as? NSNumber)?.doubleValue ?? legacy.shoulder { shoulders.append(v) }
                     }
                 case "attention":
                     let cleanApp = appName.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -624,18 +625,18 @@ actor ChronicleStore {
                         appStats[cleanApp] = cur
                     }
                 case "input":
-                    if kind == "rhythm" {
-                        keystrokes += (meta?["keystrokes"] as? Int) ?? 0
-                        backspaces += (meta?["backspaces"] as? Int) ?? 0
-                        clicks += (meta?["mouseClicks"] as? Int) ?? 0
-                        scrolls += (meta?["scrollEvents"] as? Int) ?? 0
-                        secureBlocked += (meta?["secureBlockedEvents"] as? Int) ?? 0
+                    if kind == "rhythm" || kind == "rhythm_30s" {
+                        keystrokes += (meta?["keystrokes"] as? NSNumber)?.intValue ?? 0
+                        backspaces += (meta?["backspaces"] as? NSNumber)?.intValue ?? 0
+                        clicks += (meta?["mouseClicks"] as? NSNumber)?.intValue ?? 0
+                        scrolls += (meta?["scrollEvents"] as? NSNumber)?.intValue ?? 0
+                        secureBlocked += (meta?["secureBlockedEvents"] as? NSNumber)?.intValue ?? 0
                     } else if kind == "utterance" {
                         utteranceCount += 1
                         let candidate = (bodyText.isEmpty ? title : bodyText)
                             .replacingOccurrences(of: "\n", with: " ")
                             .trimmingCharacters(in: .whitespacesAndNewlines)
-                        if highlights.count < 6 && candidate.count >= 4 {
+                        if highlights.count < 6 && ChronicleDigestBuilder.isMeaningfulHighlight(candidate) {
                             let short = String(candidate.prefix(48))
                             if seenHighlights.insert(short.lowercased()).inserted {
                                 highlights.append(short)
@@ -643,11 +644,12 @@ actor ChronicleStore {
                         }
                     } else if kind.hasPrefix("clipboard") {
                         clipboardCount += 1
-                        if kind == "clipboard_text" && highlights.count < 6 {
+                        let isTextClip = kind == "clipboard_text" || (kind == "clipboard_copy" && title == "剪贴板文本")
+                        if isTextClip && highlights.count < 6 {
                             let candidate = (bodyText.isEmpty ? title : bodyText)
                                 .replacingOccurrences(of: "\n", with: " ")
                                 .trimmingCharacters(in: .whitespacesAndNewlines)
-                            if candidate.count >= 4 && !candidate.hasPrefix("http") {
+                            if ChronicleDigestBuilder.isMeaningfulHighlight(candidate) {
                                 let short = String(candidate.prefix(48))
                                 if seenHighlights.insert(short.lowercased()).inserted {
                                     highlights.append(short)
@@ -1025,7 +1027,7 @@ actor ChronicleStore {
             return false
         }
 
-        // 5.5 V2.6 L5 去重键 + 每日 ~2KB Markdown 切片（含 day.md 与 latest.md，0o600）
+        // 5.5 V2.6/V2.7 L5 去重键 + 每日 ~2KB Markdown 切片（含 rhythm_30s、历史 bodyText 回退、clipboard_copy 与拼音碎片过滤）
         let today = ChronicleStore.dayKey(for: now)
         let outID = await store.recordEvent(ChronicleIncomingEvent(
             timestamp: now,
@@ -1037,15 +1039,55 @@ actor ChronicleStore {
             bodyText: "mokuku",
             metadataJSON: "{\"key\":\"git:abc123\",\"hash\":\"abc1234567\",\"repo\":\"mokuku\"}"
         ))
+        _ = await store.recordEvent(ChronicleIncomingEvent(
+            timestamp: now,
+            domain: "input",
+            kind: "rhythm_30s",
+            appName: "Mokuku",
+            title: "keys=42 bs=3 clicks=5",
+            metadataJSON: "{\"keystrokes\":42,\"backspaces\":3,\"mouseClicks\":5,\"scrollEvents\":2,\"secureBlockedEvents\":1}"
+        ))
+        _ = await store.recordEvent(ChronicleIncomingEvent(
+            timestamp: now,
+            domain: "body",
+            kind: "body_state",
+            appName: "Mokuku",
+            title: "在座生理切片",
+            bodyText: "seated=1.00 roll=-2.5° shoulder=+1.4° strain=30s",
+            metadataJSON: "{\"samples\":6,\"seatedRatio\":1.0}"
+        ))
+        _ = await store.recordEvent(ChronicleIncomingEvent(
+            timestamp: now,
+            domain: "input",
+            kind: "utterance",
+            appName: "Antigravity",
+            title: "文本输入",
+            bodyText: "fansikan"
+        ))
+        _ = await store.recordEvent(ChronicleIncomingEvent(
+            timestamp: now,
+            domain: "input",
+            kind: "clipboard_copy",
+            appName: "Xcode",
+            title: "剪贴板文本",
+            bodyText: "自适应视觉变频调度器验证完成"
+        ))
         guard outID != nil else { return false }
         let seenOut = await store.existingOutputKeys(since: now.timeIntervalSince1970 - 3600)
         guard seenOut.contains("git:abc123") else { return false }
         let digestDir = tempDir.appendingPathComponent("digests", isDirectory: true)
+        let expectedRollMed = String(format: "%+.1f°", (1.2 - 2.5) * 0.5)
         guard let digestURL = await store.writeDailyDigest(day: today, to: digestDir),
               let digestText = try? String(contentsOf: digestURL, encoding: .utf8),
               let latestText = try? String(contentsOf: digestDir.appendingPathComponent("latest.md"), encoding: .utf8),
               digestText == latestText,
               digestText.contains("feat: ship v2.6 daily digest"),
+              digestText.contains("击键: 42"),
+              digestText.contains(expectedRollMed),
+              digestText.contains("+1.4°"),
+              digestText.contains("0.5 分钟"),
+              digestText.contains("自适应视觉变频调度器验证完成"),
+              !digestText.contains("fansikan"),
               digestText.utf8.count <= 2400,
               let dAttrs = try? fm.attributesOfItem(atPath: digestURL.path),
               let dMode = dAttrs[.posixPermissions] as? NSNumber,

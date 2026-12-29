@@ -8,8 +8,7 @@ import UniformTypeIdentifiers
 /// - 100% 鼠标穿透纯抬头显示，不贪婪拦截点击，移近即退透至 0.06；
 /// - 后台独立线程 `AXObserver` 事件驱动深度感知窗口标题、焦点分区、脱敏路径、网页主域与结构线索，针对飞书/通知/来电做深度提纯；
 /// - 打通「眼睛（坐姿）」与「脑子（Thread）」跨插件共鸣：离座归来自动递线头、深度心流错峰自检、疲态脑雾粤语轻提醒；
-/// - 长期本地「墨咕记忆机制」：在不限量模式下高强度理解焦点并提炼忙碌主线与分应用省流规则，后续毫秒级本地清洗省 token；
-/// - 严格默认关闭的「用户体验计划」：仅在用户主动开启后收集强脱敏规则/结构样本，支持实时预览、本地导出 JSON 与一键清空。
+/// - 长期本地「墨咕记忆机制」：在不限量模式下高强度理解焦点并提炼忙碌主线与分应用省流规则，后续毫秒级本地清洗省 token。
 @MainActor
 final class MokukuThread: NSObject, ObservableObject, NSMenuDelegate {
     static var testStorageDirectory: URL?
@@ -33,7 +32,6 @@ final class MokukuThread: NSObject, ObservableObject, NSMenuDelegate {
                 usage: context.usage,
                 openSettings: context.openSettings,
                 memoryStorageURL: testDir?.appendingPathComponent("thread-memory.json"),
-                telemetryStorageURL: testDir?.appendingPathComponent("experience-telemetry.json"),
                 attentionStorageURL: testDir?.appendingPathComponent("attention-ledger.json")
             )
             thread.start()
@@ -45,10 +43,8 @@ final class MokukuThread: NSObject, ObservableObject, NSMenuDelegate {
         }
     }
 
-    let diagnostics = HUDDiagnostics()
     let presence: CompanionPresenceHub
     let memoryStore: ThreadMemoryStore
-    let telemetryStore: ExperienceTelemetryStore
     let attentionLedger: AttentionLedger
 
     private weak var companion: CompanionStage?
@@ -115,7 +111,6 @@ final class MokukuThread: NSObject, ObservableObject, NSMenuDelegate {
     @Published var titles: Bool {
         didSet {
             guard oldValue != titles else { return }
-            diagnostics.stop()
             defaults.set(titles, forKey: "thread.titles")
             trusted = titles && AXIsProcessTrusted()
             workspaceService.update(consumerID: "thread", titlesEnabled: titles)
@@ -179,29 +174,11 @@ final class MokukuThread: NSObject, ObservableObject, NSMenuDelegate {
     @Published var showPayloadPreview: Bool = false
     @Published private(set) var previewPayloadText: String = ""
 
-    // MARK: - V2.2 长期记忆、省流规则与严格 Opt-In 用户体验计划（全 @Published，零 @State）
+    // MARK: - V2.2 长期记忆与省流规则（全 @Published，零 @State）
 
     @Published private(set) var memorySnapshot: ThreadMemorySnapshot = .empty
     @Published private(set) var fourLensSummary: FourLensSummary = .empty
     @Published private(set) var activeResonanceAside: String? = nil
-    @Published var telemetryLevel: ExperienceTelemetryLevel {
-        didSet {
-            guard oldValue != telemetryLevel else { return }
-            defaults.set(telemetryLevel.rawValue, forKey: "thread.telemetry.level")
-            telemetryExportStatus = ""
-            let nextLevel = telemetryLevel
-            Task { [weak self, telemetryStore] in
-                await telemetryStore.setLevel(nextLevel)
-                let summary = await telemetryStore.statsSummary()
-                guard let self else { return }
-                self.telemetrySummary = summary
-            }
-        }
-    }
-    @Published private(set) var telemetrySummary: String = "用户体验计划已关闭（本机零收集）"
-    @Published var showTelemetryPreview: Bool = false
-    @Published private(set) var telemetryPreviewText: String = ""
-    @Published private(set) var telemetryExportStatus: String = ""
 
     var currentSemanticConfig: SemanticServiceConfig {
         SemanticServiceConfig(
@@ -224,7 +201,6 @@ final class MokukuThread: NSObject, ObservableObject, NSMenuDelegate {
         coveredDisplays: @escaping @MainActor () -> Set<CGDirectDisplayID> = { PetFullscreenMonitor.coveredDisplays() },
         useKeychain: Bool = true,
         memoryStorageURL: URL? = nil,
-        telemetryStorageURL: URL? = nil,
         attentionStorageURL: URL? = nil
     ) {
         self.companion = companion
@@ -236,7 +212,6 @@ final class MokukuThread: NSObject, ObservableObject, NSMenuDelegate {
         self.chronicleBus = chronicleBus
         self.usageTracker = usage
         self.memoryStore = ThreadMemoryStore(storageURL: memoryStorageURL)
-        self.telemetryStore = ExperienceTelemetryStore(storageURL: telemetryStorageURL)
         self.attentionLedger = AttentionLedger(storageURL: attentionStorageURL)
         self.defaults = defaults
         self.openSettingsAction = openSettings
@@ -252,21 +227,14 @@ final class MokukuThread: NSObject, ObservableObject, NSMenuDelegate {
         let rawMode = defaults.string(forKey: "thread.model.trafficMode") ?? defaultCfg.trafficMode.rawValue
         self.trafficMode = ModelTrafficMode(rawValue: rawMode) ?? .off
 
-        let rawTelemetry = defaults.string(forKey: "thread.telemetry.level") ?? ExperienceTelemetryLevel.off.rawValue
-        self.telemetryLevel = ExperienceTelemetryLevel(rawValue: rawTelemetry) ?? .off
-
         super.init()
         statusSubmenu.delegate = self
         refreshStoredKeyFlag()
-        let initialTelemetry = self.telemetryLevel
-        Task { [weak self, memoryStore, telemetryStore, attentionLedger] in
-            await telemetryStore.setLevel(initialTelemetry)
+        Task { [weak self, memoryStore, attentionLedger] in
             let memSnap = await memoryStore.snapshot()
-            let telSummary = await telemetryStore.statsSummary()
             let lens = await attentionLedger.todaySummary()
             guard let self else { return }
             self.memorySnapshot = memSnap
-            self.telemetrySummary = telSummary
             self.fourLensSummary = lens
         }
     }
@@ -291,7 +259,7 @@ final class MokukuThread: NSObject, ObservableObject, NSMenuDelegate {
         }
 
         syncSemanticConfig()
-        refreshMemoryAndTelemetryUI()
+        refreshMemoryUI()
         installObservers()
         rebuildStatusSubmenu()
 
@@ -312,7 +280,6 @@ final class MokukuThread: NSObject, ObservableObject, NSMenuDelegate {
         guard started else { return }
         flushActiveFocusDuration(upTo: ProcessInfo.processInfo.systemUptime, force: true)
         started = false
-        diagnostics.stop()
         removeObservers()
         stopPointerTimer()
         cancelCadenceTasks()
@@ -434,17 +401,14 @@ final class MokukuThread: NSObject, ObservableObject, NSMenuDelegate {
         guard started, !demo else { return }
         let now = ProcessInfo.processInfo.systemUptime
         let completedTaskID = (correction == .pastCompleted) ? snapshot.primaryReturn?.id : nil
-        Task { [weak self, engine, semantic, telemetryStore, attentionLedger] in
+        Task { [weak self, engine, semantic, attentionLedger] in
             await semantic.cancelPending()
             let updated = await engine.applyUserCorrection(correction, at: now)
             if let completedTaskID {
                 await attentionLedger.recordTaskCompleted(taskID: completedTaskID)
             }
-            await telemetryStore.recordStats(localRuleHits: 0, userCorrections: 1)
-            let summary = await telemetryStore.statsSummary()
             let lens = await attentionLedger.todaySummary()
             guard let self, self.started, !self.demo else { return }
-            self.telemetrySummary = summary
             self.fourLensSummary = lens
             self.snapshot = updated
             self.lastCurrentTaskID = updated.current?.id
@@ -500,16 +464,14 @@ final class MokukuThread: NSObject, ObservableObject, NSMenuDelegate {
         }
     }
 
-    // MARK: - V2.2 长期记忆与用户体验计划控制动作
+    // MARK: - V2.2 长期记忆控制动作
 
-    func refreshMemoryAndTelemetryUI() {
-        Task { [weak self, memoryStore, telemetryStore, attentionLedger] in
+    func refreshMemoryUI() {
+        Task { [weak self, memoryStore, attentionLedger] in
             let memSnap = await memoryStore.snapshot()
-            let telSummary = await telemetryStore.statsSummary()
             let lens = await attentionLedger.todaySummary()
             guard let self else { return }
             self.memorySnapshot = memSnap
-            self.telemetrySummary = telSummary
             self.fourLensSummary = lens
         }
     }
@@ -556,52 +518,6 @@ final class MokukuThread: NSObject, ObservableObject, NSMenuDelegate {
             let snap = await memoryStore.snapshot()
             guard let self else { return }
             self.memorySnapshot = snap
-        }
-    }
-
-    func openTelemetryPreview() {
-        let appVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.3.0"
-        Task { [weak self, telemetryStore, attentionLedger] in
-            let redactedLens = await attentionLedger.redactedSummary()
-            let json = await telemetryStore.previewJSON(appVersion: appVersion, attentionSummary: redactedLens)
-            guard let self else { return }
-            self.telemetryPreviewText = json
-            self.showTelemetryPreview = true
-        }
-    }
-
-    func exportTelemetryPackage() {
-        let appVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.3.0"
-        Task { [weak self, telemetryStore, attentionLedger] in
-            let redactedLens = await attentionLedger.redactedSummary()
-            guard let data = try? await telemetryStore.exportData(appVersion: appVersion, attentionSummary: redactedLens) else {
-                self?.telemetryExportStatus = "生成脱敏包失败"
-                return
-            }
-            guard let self else { return }
-            let panel = NSSavePanel()
-            panel.title = "导出 Mokuku 脱敏体验优化包"
-            panel.nameFieldStringValue = "mokuku-experience-redacted.json"
-            panel.allowedContentTypes = [.json]
-            panel.canCreateDirectories = true
-            let response = panel.runModal()
-            guard response == .OK, let destURL = panel.url else { return }
-            do {
-                try data.write(to: destURL, options: .atomic)
-                self.telemetryExportStatus = "已导出脱敏包至 \(destURL.lastPathComponent)"
-            } catch {
-                self.telemetryExportStatus = "导出失败：\(error.localizedDescription)"
-            }
-        }
-    }
-
-    func clearTelemetryRecords() {
-        Task { [weak self, telemetryStore] in
-            await telemetryStore.clearAll()
-            let summary = await telemetryStore.statsSummary()
-            guard let self else { return }
-            self.telemetrySummary = summary
-            self.telemetryExportStatus = "已清空全部体验计划记录"
         }
     }
 
@@ -698,7 +614,6 @@ final class MokukuThread: NSObject, ObservableObject, NSMenuDelegate {
         guard started, !demo, trafficMode != .off, snap.current != nil else { return }
         let worker = semantic
         let memStore = memoryStore
-        let telStore = telemetryStore
         let effectiveEnrichment = enrichment ?? lastEnrichment
         Task { [weak self] in
             let owner = self
@@ -734,16 +649,8 @@ final class MokukuThread: NSObject, ObservableObject, NSMenuDelegate {
                     }
                     if let rule = judgment.suggestedAppRule {
                         await memStore.upsertAppRule(rule)
-                        await telStore.recordRuleSuggestion(rule)
                     }
-                    if let sig = signal {
-                        await telStore.recordSample(
-                            signal: sig,
-                            relation: judgment.relation.rawValue,
-                            usedLocalRule: localRuleMatched
-                        )
-                    }
-                    owner.refreshMemoryAndTelemetryUI()
+                    owner.refreshMemoryUI()
                     guard !owner.demo, after != before else { return }
                     owner.applySemanticSnapshot(before: before, after: after, at: ProcessInfo.processInfo.systemUptime)
                 }
@@ -958,11 +865,8 @@ final class MokukuThread: NSObject, ObservableObject, NSMenuDelegate {
 
         lastSignalAt = signal.timestamp
         let generation = revision
-        Task { [weak self, engine, memoryStore, telemetryStore, attentionLedger] in
+        Task { [weak self, engine, memoryStore, attentionLedger] in
             let appliedRule = await memoryStore.applyLocalRule(to: signal)
-            if appliedRule != nil {
-                await telemetryStore.recordStats(localRuleHits: 1, userCorrections: 0)
-            }
             let enrichment = InterruptionAndFeishuAnalyzer.analyze(
                 bundleID: signal.bundleID,
                 appName: signal.appName,
@@ -988,7 +892,7 @@ final class MokukuThread: NSObject, ObservableObject, NSMenuDelegate {
             if signal.isTransientDialog || enrichment.shouldIgnoreAsMicroSwitch || appliedRule?.shouldIgnore == true {
                 guard let self, self.started, !self.demo, self.revision == generation else { return }
                 if appliedRule != nil || enrichment.interruptionKind != .none {
-                    self.refreshMemoryAndTelemetryUI()
+                    self.refreshMemoryUI()
                 }
                 return
             }
@@ -997,7 +901,7 @@ final class MokukuThread: NSObject, ObservableObject, NSMenuDelegate {
             let metrics = await engine.focusMetrics(at: signal.timestamp)
             guard let self, self.started, !self.demo, self.revision == generation else { return }
             if appliedRule != nil || enrichment.interruptionKind != .none {
-                self.refreshMemoryAndTelemetryUI()
+                self.refreshMemoryUI()
             }
             self.applyLiveSnapshot(
                 updated,
@@ -1159,7 +1063,7 @@ final class MokukuThread: NSObject, ObservableObject, NSMenuDelegate {
                 let lens = await attentionLedger.todaySummary()
                 guard let self else { return }
                 self.fourLensSummary = lens
-                self.refreshMemoryAndTelemetryUI()
+                self.refreshMemoryUI()
             }
         } else if structuralChanged {
             Task { [weak self, engine, attentionLedger] in
@@ -1696,8 +1600,8 @@ struct ThreadSettings: View {
                     .foregroundStyle(.secondary)
 
                 if thread.trafficMode != .off {
-                    TextField("服务地址", text: $thread.modelBaseURL, prompt: Text("https://api.openai.com/v1"))
-                    TextField("模型名称", text: $thread.modelName, prompt: Text("例如 gpt-4o-mini"))
+                    TextField("服务地址", text: $thread.modelBaseURL, prompt: Text(verbatim: "填入兼容 OpenAI 的接口地址"))
+                    TextField("模型名称", text: $thread.modelName, prompt: Text(verbatim: "填入模型名"))
 
                     HStack(spacing: 8) {
                         SecureField(
@@ -1849,27 +1753,6 @@ struct ThreadSettings: View {
                         Divider()
 
                         VStack(alignment: .leading, spacing: 8) {
-                            Picker("用户体验计划", selection: $thread.telemetryLevel) {
-                                ForEach(ExperienceTelemetryLevel.allCases) { level in
-                                    Text(level.label).tag(level)
-                                }
-                            }
-                            Text(thread.telemetrySummary)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-
-                            HStack(spacing: 10) {
-                                Button("预览脱敏数据") { thread.openTelemetryPreview() }
-                                Button("导出…") { thread.exportTelemetryPackage() }
-                                Button("清空") { thread.clearTelemetryRecords() }
-                            }
-
-                            if !thread.telemetryExportStatus.isEmpty {
-                                Text(thread.telemetryExportStatus)
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
-
                             Button(thread.demo ? "结束演示" : "播放星轨演示") { thread.toggleDemo() }
 
                             if !thread.demo && (thread.snapshot.current != nil || thread.snapshot.primaryReturn != nil) {
@@ -1887,10 +1770,6 @@ struct ThreadSettings: View {
                                 .controlSize(.small)
                             }
                         }
-
-                        Divider()
-
-                        HUDDiagnosticSection(session: thread.diagnostics, titles: thread.titles)
                     }
                     .padding(.top, 6)
                 }
@@ -1922,35 +1801,6 @@ struct ThreadSettings: View {
             .padding(18)
             .frame(width: 540, height: 420)
         }
-        .background(
-            Color.clear
-                .sheet(isPresented: $thread.showTelemetryPreview) {
-                    VStack(alignment: .leading, spacing: 12) {
-                        HStack {
-                            Text("用户体验计划 · 脱敏数据预览")
-                                .font(.headline)
-                            Spacer()
-                            Button("关闭") { thread.showTelemetryPreview = false }
-                                .keyboardShortcut(.cancelAction)
-                        }
-                        Text("以下为将导出的本地 JSON 原文：所有邮箱、URL、本地路径、单号与私人文件名均已脱敏。")
-                            .font(.callout)
-                            .foregroundStyle(.secondary)
-                        ScrollView {
-                            Text(verbatim: thread.telemetryPreviewText)
-                                .font(.system(.caption, design: .monospaced))
-                                .textSelection(.enabled)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .padding(10)
-                        }
-                        .background(Color(nsColor: .textBackgroundColor))
-                        .clipShape(RoundedRectangle(cornerRadius: 8))
-                        .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.secondary.opacity(0.25), lineWidth: 1))
-                    }
-                    .padding(18)
-                    .frame(width: 560, height: 440)
-                }
-        )
     }
 }
 

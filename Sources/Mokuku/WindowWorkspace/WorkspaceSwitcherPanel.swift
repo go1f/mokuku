@@ -15,7 +15,7 @@ final class WorkspaceSwitcherPanelController {
     func show(activateForTyping: Bool) {
         guard let controller else { return }
         if panel == nil {
-            let p = FocusableFloatingPanel(size: NSSize(width: 660, height: 484))
+            let p = FocusableFloatingPanel(size: NSSize(width: 680, height: 516))
             p.onResignKey = { [weak controller] in
                 Task { @MainActor in
                     guard let controller, controller.isSearchActive else { return }
@@ -32,7 +32,7 @@ final class WorkspaceSwitcherPanelController {
             ?? NSScreen.main
             ?? NSScreen.screens.first
         let desiredHeight = computeHeight(for: controller.filteredItems.count)
-        panel.setContentSize(NSSize(width: 660, height: desiredHeight))
+        panel.setContentSize(NSSize(width: 680, height: desiredHeight))
         if let targetScreen {
             panel.positionCentered(on: targetScreen)
         }
@@ -59,8 +59,8 @@ final class WorkspaceSwitcherPanelController {
     }
 
     private func computeHeight(for itemCount: Int) -> CGFloat {
-        let clamped = max(2, min(7, itemCount))
-        return CGFloat(48 + clamped * 58 + 30)
+        let clamped = max(2, min(6, itemCount))
+        return CGFloat(44 + clamped * 74 + 28)
     }
 
     private func installLocalKeyMonitor() {
@@ -142,9 +142,6 @@ private struct WorkspaceSwitcherView: View {
                     .font(.system(size: 13.5, weight: .semibold))
                     .foregroundStyle(.primary)
                 Spacer()
-                Text("直接打字搜索")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
             }
             if controller.isSearchActive && !controller.query.isEmpty {
                 Button {
@@ -266,50 +263,28 @@ private struct SwitcherRow: View {
     let selected: Bool
 
     var body: some View {
-        HStack(spacing: 14) {
+        HStack(spacing: 16) {
             appIcon
                 .resizable()
                 .interpolation(.high)
-                .frame(width: 40, height: 40)
-                .shadow(color: .black.opacity(0.14), radius: 2, y: 1)
+                .frame(width: 54, height: 54)
+                .shadow(color: .black.opacity(0.18), radius: 3, y: 1.5)
 
-            VStack(alignment: .leading, spacing: 2.5) {
+            VStack(alignment: .leading, spacing: 3) {
                 Text(item.title)
-                    .font(.system(size: 14.5, weight: selected ? .semibold : .medium))
+                    .font(.system(size: 15.5, weight: selected ? .semibold : .medium))
                     .foregroundStyle(.primary)
                     .lineLimit(1)
                 Text(item.subtitle)
-                    .font(.system(size: 12))
+                    .font(.system(size: 12.5))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
             }
 
-            Spacer(minLength: 8)
-
-            HStack(spacing: 5) {
-                if item.isChromeTab {
-                    Text("Tab")
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .foregroundStyle(selected ? Color.accentColor : .secondary)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(
-                            Capsule().fill(selected ? Color.accentColor.opacity(0.18) : Color.primary.opacity(0.08))
-                        )
-                }
-                if !item.displayName.isEmpty {
-                    Text(item.displayName)
-                        .font(.system(size: 10.5, weight: .medium))
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, 6.5)
-                        .padding(.vertical, 2)
-                        .background(Capsule().fill(Color.primary.opacity(0.07)))
-                        .lineLimit(1)
-                }
-            }
+            Spacer(minLength: 4)
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 9)
         .background(
             RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .fill(selected ? Color.accentColor.opacity(0.22) : Color.clear)

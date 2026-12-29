@@ -67,7 +67,9 @@ struct ContextSignal: Equatable, Sendable {
 final class ContextEventSource: @unchecked Sendable {
     static let workerThreadName = "com.kojyufu.mokuku.ax-observer"
     private static let axTimeoutSeconds: Float = 0.08
-    private static let debounceInterval: CFTimeInterval = 0.15
+    private static let debounceInterval: CFTimeInterval = 0.35
+    private static let typingBackoffSeconds: Double = 1.8
+    private static let samePIDPassiveCooldown: Double = 1.5
 
     private static let sensitiveAppKeywords: [String] = [
         "1password",
@@ -716,6 +718,8 @@ final class ContextEventSource: @unchecked Sendable {
         private var observedWindowElement: AXUIElement?
         private var debounceTimer: CFRunLoopTimer?
         private var pendingDebounceTrigger: ContextSignal.Trigger?
+        private var lastPassiveSamplePID: pid_t = 0
+        private var lastPassiveSampleAt: Double = 0
 
         init(titlesEnabled: Bool, onSignal: @escaping @Sendable (ContextSignal) -> Void) {
             self.titlesEnabled = titlesEnabled
@@ -1037,14 +1041,27 @@ final class ContextEventSource: @unchecked Sendable {
             }
         }
 
-        private func scheduleDebouncedSampleOnWorker(trigger: ContextSignal.Trigger) {
+        private func scheduleDebouncedSampleOnWorker(trigger: ContextSignal.Trigger, minDelay: CFTimeInterval? = nil) {
             guard let rl = CFRunLoopGetCurrent() else { return }
             // 同窗口内合并防抖时保留更有信息量的 axTitle 触发类型。
             if pendingDebounceTrigger != .axTitle {
                 pendingDebounceTrigger = trigger
             }
 
-            let fireDate = CFAbsoluteTimeGetCurrent() + ContextEventSource.debounceInterval
+            let delay: CFTimeInterval
+            if let minDelay {
+                delay = max(ContextEventSource.debounceInterval, minDelay)
+            } else {
+                let sinceKey = InputSensorService.secondsSinceLastKeystroke()
+                if sinceKey < ContextEventSource.typingBackoffSeconds {
+                    // 用户正在积极打字时主动退让，绝不在输入法上屏途中爬取前台 App 的 AX 树。
+                    delay = ContextEventSource.typingBackoffSeconds
+                } else {
+                    delay = ContextEventSource.debounceInterval
+                }
+            }
+
+            let fireDate = CFAbsoluteTimeGetCurrent() + delay
             if let existing = debounceTimer, CFRunLoopTimerIsValid(existing) {
                 CFRunLoopTimerSetNextFireDate(existing, fireDate)
                 return
@@ -1076,6 +1093,22 @@ final class ContextEventSource: @unchecked Sendable {
             debounceTimer = nil
             pendingDebounceTrigger = nil
             guard !isStopped, titlesEnabled, currentPID > 0 else { return }
+
+            let now = ProcessInfo.processInfo.systemUptime
+            let sinceKey = InputSensorService.secondsSinceLastKeystroke(now: now)
+            if sinceKey < ContextEventSource.typingBackoffSeconds {
+                let remaining = max(ContextEventSource.debounceInterval, ContextEventSource.typingBackoffSeconds - sinceKey)
+                scheduleDebouncedSampleOnWorker(trigger: trigger, minDelay: remaining)
+                return
+            }
+            if currentPID == lastPassiveSamplePID,
+               (now - lastPassiveSampleAt) < ContextEventSource.samePIDPassiveCooldown {
+                let remaining = ContextEventSource.samePIDPassiveCooldown - (now - lastPassiveSampleAt)
+                scheduleDebouncedSampleOnWorker(trigger: trigger, minDelay: max(ContextEventSource.debounceInterval, remaining))
+                return
+            }
+            lastPassiveSamplePID = currentPID
+            lastPassiveSampleAt = now
             performSampleOnWorker(
                 pid: currentPID,
                 bundleID: currentBundleID,

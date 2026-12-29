@@ -765,6 +765,22 @@ final class ChronicleController: ObservableObject {
         if let lumaMed { parts.append(String(format: "luma=%.2f", lumaMed)) }
         if strained > 0 { parts.append(String(format: "strain=%.0fs", strained)) }
 
+        var metaDict: [String: Any] = [
+            "samples": count,
+            "seatedRatio": (seatedRatio * 1000).rounded() / 1000,
+            "strainSeconds": (strained * 10).rounded() / 10
+        ]
+        if let rollMed { metaDict["rollMedianDeg"] = (rollMed * 100).rounded() / 100 }
+        if let shoulderMed { metaDict["shoulderMedianDeg"] = (shoulderMed * 100).rounded() / 100 }
+        if let lumaMed { metaDict["lumaMedian"] = (lumaMed * 1000).rounded() / 1000 }
+        let metaJSON: String
+        if let data = try? JSONSerialization.data(withJSONObject: metaDict, options: [.sortedKeys]),
+           let str = String(data: data, encoding: .utf8) {
+            metaJSON = str
+        } else {
+            metaJSON = "{\"samples\":\(count),\"seatedRatio\":\(String(format: "%.3f", seatedRatio))}"
+        }
+
         enqueue(ChronicleIncomingEvent(
             domain: "body",
             kind: "body_state",
@@ -773,7 +789,7 @@ final class ChronicleController: ObservableObject {
             title: seatedRatio >= 0.5 ? "在座生理切片" : "离座/弱可见切片",
             bodyText: parts.joined(separator: " "),
             durationSeconds: Self.bodyFlushInterval,
-            metadataJSON: "{\"samples\":\(count),\"seatedRatio\":\(String(format: "%.3f", seatedRatio))}"
+            metadataJSON: metaJSON
         ))
     }
 

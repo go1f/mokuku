@@ -95,6 +95,13 @@ final class CameraController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
     private var faceBusy = false, bodyBusy = false
     private var tuning = MonitorTuning()
     private var handMonitoring = true, oralMonitoring = false
+    private var forceHighCadence = false
+    private var cadenceRates = VisionCadenceRates(tier: .active, faceHertz: 6, bodyHertz: 3, allowAuxiliaryDetectors: true)
+    var currentCadenceTier: VisionCadenceTier {
+        lifecycleLock.lock()
+        defer { lifecycleLock.unlock() }
+        return cadenceRates.tier
+    }
     private var startedAt = 0.0, firstVideoSent = false
     private var bodyCache: (timestamp: Double, count: Int, joints: [PostureCore.Joint: JointPoint])?
     private var bodyFailure = "肩部模型正在准备"
@@ -155,6 +162,12 @@ final class CameraController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
     private var scheduler = AnalysisScheduler()
     private var bodyScheduler = AnalysisScheduler(hertz: 3)
     private var schedulerHertz = 6.0, bodySchedulerHertz = 3.0
+    private var cadence = AdaptiveVisionCadence()
+    private var poseSmoother = PoseSignalSmoother()
+    private var lastSmoothedAngles: (roll: Double?, yaw: Double?, pitch: Double?) = (nil, nil, nil)
+    private var lastFaceBox: FaceBox?
+    private var lastFaceROIGrid: [Double] = []
+    private var handHotUntil = -Double.infinity
     private var lastHandAt = -Double.infinity
     private var cachedHandTips: [JointPoint] = []
     private var handGeneration = -1
@@ -198,9 +211,9 @@ final class CameraController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
 
     deinit { observations.forEach(NotificationCenter.default.removeObserver) }
 
-    func configureAnalysis(tuning: MonitorTuning, hands: Bool, oral: Bool) {
+    func configureAnalysis(tuning: MonitorTuning, hands: Bool, oral: Bool, forceHighCadence: Bool = false) {
         lifecycleLock.lock()
-        self.tuning = tuning.normalized; handMonitoring = hands; oralMonitoring = oral
+        self.tuning = tuning.normalized; handMonitoring = hands; oralMonitoring = oral; self.forceHighCadence = forceHighCadence
         lifecycleLock.unlock()
     }
     func start(backend: BodyBackend = .appleVision) {
@@ -475,7 +488,8 @@ final class CameraController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         let now = ProcessInfo.processInfo.systemUptime
         lifecycleLock.lock()
         guard generation == token, desiredRunning, capturing else { lifecycleLock.unlock(); return }
-        let config = tuning, hands = handMonitoring, oral = oralMonitoring
+        let config = tuning, hands = handMonitoring, oral = oralMonitoring, forceHigh = forceHighCadence
+        let rates = cadenceRates
         let landmarks = needsFaceLandmarks, name = deviceName, hash = deviceHash, bodySignature = configuredBodySignature
         let first = !firstVideoSent; firstVideoSent = true
         let latency = now - startedAt
@@ -500,16 +514,31 @@ final class CameraController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
             self.onFirstVideoFrame?(latency)
         } }
         if analysisGeneration != token {
-            analysisGeneration = token; scheduler.reset(); bodyScheduler.reset()
+            analysisGeneration = token
+            scheduler.reset(); bodyScheduler.reset()
+            cadence.reset(); poseSmoother.reset()
+            lastSmoothedAngles = (nil, nil, nil)
+            lastFaceBox = nil; lastFaceROIGrid = []
+            handHotUntil = -.infinity
+            let initialRates = VisionCadenceRates(tier: .active, faceHertz: max(0.5, config.faceHertz), bodyHertz: max(0, config.bodyHertz), allowAuxiliaryDetectors: true)
+            lifecycleLock.lock(); cadenceRates = initialRates; lifecycleLock.unlock()
         }
-        if schedulerHertz != config.faceHertz { schedulerHertz = config.faceHertz; scheduler = AnalysisScheduler(hertz: schedulerHertz) }
-        if bodySchedulerHertz != config.bodyHertz { bodySchedulerHertz = config.bodyHertz; bodyScheduler = AnalysisScheduler(hertz: bodySchedulerHertz) }
-        if bodyScheduler.shouldProcess(at: now) {
-            lifecycleLock.lock()
-            let ready = generation == token && desiredRunning && capturing && !bodyBusy && now >= retryBodyAt
-            if ready { bodyBusy = true }
-            lifecycleLock.unlock()
-            if ready { bodyQueue.async { [weak self] in self?.analyzeBody(buffer, timestamp: now, token: token, backend: backend) } }
+        let effectiveFaceHz = forceHigh ? max(0.5, config.faceHertz) : max(0.5, rates.faceHertz)
+        let effectiveBodyHz = forceHigh ? max(0, config.bodyHertz) : max(0, rates.bodyHertz)
+        if abs(schedulerHertz - effectiveFaceHz) > 0.01 {
+            schedulerHertz = effectiveFaceHz; scheduler = AnalysisScheduler(hertz: schedulerHertz)
+        }
+        if effectiveBodyHz > 0 {
+            if abs(bodySchedulerHertz - effectiveBodyHz) > 0.01 {
+                bodySchedulerHertz = effectiveBodyHz; bodyScheduler = AnalysisScheduler(hertz: bodySchedulerHertz)
+            }
+            if bodyScheduler.shouldProcess(at: now) {
+                lifecycleLock.lock()
+                let ready = generation == token && desiredRunning && capturing && !bodyBusy && now >= retryBodyAt
+                if ready { bodyBusy = true }
+                lifecycleLock.unlock()
+                if ready { bodyQueue.async { [weak self] in self?.analyzeBody(buffer, timestamp: now, token: token, backend: backend) } }
+            }
         }
         guard scheduler.shouldProcess(at: now) else { return }
         lifecycleLock.lock()
@@ -617,13 +646,55 @@ final class CameraController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         ciContext.render(image, to: bodyBuffer!, bounds: CGRect(x: 0, y: 0, width: width, height: height), colorSpace: bodyColorSpace)
         return bodyBuffer!
     }
+    private func computeFaceMouthROIGrid(from buffer: CVPixelBuffer, box: FaceBox) -> [Double]? {
+        guard CVPixelBufferGetPixelFormatType(buffer) == kCVPixelFormatType_32BGRA,
+              CVPixelBufferLockBaseAddress(buffer, .readOnly) == kCVReturnSuccess else {
+            return nil
+        }
+        defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
+        guard let base = CVPixelBufferGetBaseAddress(buffer) else { return nil }
+        let width = CVPixelBufferGetWidth(buffer)
+        let height = CVPixelBufferGetHeight(buffer)
+        let bytesPerRow = CVPixelBufferGetBytesPerRow(buffer)
+        guard width >= 16, height >= 16 else { return nil }
+        // Vision normalized coordinates use bottom-left origin; pixel buffer uses top-left origin.
+        let minX = max(0.0, min(1.0, box.x - 0.45 * box.width))
+        let maxX = max(0.0, min(1.0, box.x + 1.45 * box.width))
+        let roiBottom = max(0.0, min(1.0, box.y - 0.55 * box.height))
+        let roiTop = max(0.0, min(1.0, box.y + box.height))
+        let minY = max(0.0, min(1.0, 1.0 - roiTop))
+        let maxY = max(0.0, min(1.0, 1.0 - roiBottom))
+        guard maxX > minX, maxY > minY else { return nil }
+
+        let ptr = base.assumingMemoryBound(to: UInt8.self)
+        let grid = 6
+        var samples: [Double] = []
+        samples.reserveCapacity(grid * grid)
+        for gy in 0..<grid {
+            let ny = minY + (Double(gy) + 0.5) / Double(grid) * (maxY - minY)
+            let y = min(height - 1, max(0, Int(ny * Double(height))))
+            let row = ptr.advanced(by: y * bytesPerRow)
+            for gx in 0..<grid {
+                let nx = minX + (Double(gx) + 0.5) / Double(grid) * (maxX - minX)
+                let x = min(width - 1, max(0, Int(nx * Double(width))))
+                let px = row.advanced(by: x * 4)
+                let luma = (0.2126 * Double(px[2]) + 0.7152 * Double(px[1]) + 0.0722 * Double(px[0])) / 255.0
+                samples.append(luma)
+            }
+        }
+        return samples
+    }
+
     private func analyzeFace(_ buffer: CVPixelBuffer, timestamp: Double, token: Int, name: String, hash: String,
                              bodySignature: String, backend: BodyBackend, hands: Bool, oral: Bool, landmarks: Bool) {
         defer { lifecycleLock.lock(); if generation == token { faceBusy = false }; lifecycleLock.unlock() }
         guard isCurrent(token, requireCapturing: true) else { return }
         let begun = ProcessInfo.processInfo.systemUptime
         let luma = computeAmbientLuma(from: buffer)
-        lifecycleLock.lock(); let preference = tuning.computePreference; lifecycleLock.unlock()
+        lifecycleLock.lock()
+        let config = tuning, preference = config.computePreference, forceHigh = forceHighCadence
+        let previousRates = cadenceRates
+        lifecycleLock.unlock()
         if faceComputePreference != preference {
             VisionCompute.configure([faceRequest, landmarksRequest, handRequest], preference: preference); faceComputePreference = preference
         }
@@ -636,8 +707,71 @@ final class CameraController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
                 let width = CVPixelBufferGetWidth(buffer), height = CVPixelBufferGetHeight(buffer)
                 let box = face.map { FaceBox(x: $0.boundingBox.minX, y: $0.boundingBox.minY,
                                              width: $0.boundingBox.width, height: $0.boundingBox.height) }
+
+                let smoothed: (roll: Double?, yaw: Double?, pitch: Double?)
+                if let face {
+                    smoothed = poseSmoother.smoothFace(
+                        roll: face.roll.map { $0.doubleValue * 180 / .pi },
+                        yaw: face.yaw.map { $0.doubleValue * 180 / .pi },
+                        pitch: face.pitch.map { $0.doubleValue * 180 / .pi },
+                        at: timestamp
+                    )
+                } else {
+                    poseSmoother.reset()
+                    smoothed = (nil, nil, nil)
+                }
+
+                var roiMotion = false
+                if let box, let roi = computeFaceMouthROIGrid(from: buffer, box: box) {
+                    if lastFaceROIGrid.count == roi.count {
+                        let meanDiff = zip(lastFaceROIGrid, roi).reduce(0.0) { $0 + abs($1.0 - $1.1) } / Double(roi.count)
+                        roiMotion = meanDiff >= 0.032
+                    } else {
+                        roiMotion = true
+                    }
+                    lastFaceROIGrid = roi
+                } else {
+                    lastFaceROIGrid = []
+                }
+
+                if roiMotion || !cachedHandTips.isEmpty || forceHigh {
+                    handHotUntil = timestamp + 2.5
+                }
+
+                var angleMotion = false
+                if let r = smoothed.roll, let pr = lastSmoothedAngles.roll, abs(Geometry.wrapDegrees(r - pr)) >= 1.8 { angleMotion = true }
+                if let y = smoothed.yaw, let py = lastSmoothedAngles.yaw, abs(Geometry.wrapDegrees(y - py)) >= 1.8 { angleMotion = true }
+                if let p = smoothed.pitch, let pp = lastSmoothedAngles.pitch, abs(Geometry.wrapDegrees(p - pp)) >= 1.8 { angleMotion = true }
+                if let r = smoothed.roll, abs(r) >= max(2.5, config.headEnterDegrees - 0.5) { angleMotion = true }
+                var boxMotion = false
+                if let box, let prev = lastFaceBox {
+                    let dx = abs((box.x + box.width * 0.5) - (prev.x + prev.width * 0.5))
+                    let dy = abs((box.y + box.height * 0.5) - (prev.y + prev.height * 0.5))
+                    let dw = abs(box.width - prev.width)
+                    boxMotion = dx >= 0.025 || dy >= 0.025 || dw >= 0.025
+                }
+                lastSmoothedAngles = smoothed
+                lastFaceBox = box
+
+                let nextRates = cadence.evaluate(
+                    baseFaceHertz: config.faceHertz,
+                    baseBodyHertz: config.bodyHertz,
+                    forceActive: forceHigh,
+                    oralEnabled: oral,
+                    faceDetected: face != nil,
+                    motionOrDeviation: angleMotion || boxMotion || roiMotion,
+                    at: timestamp
+                )
+                lifecycleLock.lock()
+                if generation == token { cadenceRates = nextRates }
+                lifecycleLock.unlock()
+
+                let allowAux = forceHigh || (previousRates.allowAuxiliaryDetectors && nextRates.allowAuxiliaryDetectors)
+                let handInterval = (timestamp < handHotUntil) ? (1.0 / 3.0) : 2.0
+                let handTTL = (timestamp < handHotUntil) ? 0.55 : 2.35
+
                 var points: [Point] = [], oralObservation: OralObservation?
-                if let face, let box, hands || oral || landmarks {
+                if allowAux, let face, let box, hands || oral || landmarks {
                     landmarksRequest.inputFaceObservations = [face]
                     let detailAvailable = (try? handler.perform([landmarksRequest])) != nil
                     if detailAvailable, let detail = landmarksRequest.results?.first?.landmarks {
@@ -647,7 +781,7 @@ final class CameraController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
                                 return Point(box.x + Double(p.x) * box.width, box.y + Double(p.y) * box.height) }
                         }
                         if landmarks { points = region(detail.allPoints) }
-                        if hands, timestamp - lastHandAt >= 1.0 / 3 {
+                        if hands, timestamp - lastHandAt >= handInterval {
                             lastHandSucceeded = (try? handler.perform([handRequest])) != nil
                             lastHandAt = timestamp
                             cachedHandTips = (lastHandSucceeded ? handRequest.results ?? [] : []).flatMap { hand in
@@ -657,27 +791,30 @@ final class CameraController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
                                     return JointPoint(Point(p.location.x, p.location.y), confidence: Double(p.confidence))
                                 }
                             }
+                            if !cachedHandTips.isEmpty { handHotUntil = max(handHotUntil, timestamp + 2.5) }
                         }
                         let outer = region(detail.outerLips)
                         if let f = FacialGeometry.features(outer: outer, inner: region(detail.innerLips), leftEye: region(detail.leftEye),
                                                            rightEye: region(detail.rightEye), nose: region(detail.nose),
                                                            image: ImageSize(Double(width), Double(height))) {
                             oralObservation = OralObservation(features: f, mouthOutline: outer,
-                                fingerTips: hands && timestamp - lastHandAt <= 0.5 ? cachedHandTips : [],
-                                handsObserved: hands && lastHandSucceeded && timestamp - lastHandAt <= 0.5)
+                                fingerTips: hands && timestamp - lastHandAt <= handTTL ? cachedHandTips : [],
+                                handsObserved: hands && lastHandSucceeded && timestamp - lastHandAt <= handTTL)
                         }
                     }
                 }
                 lifecycleLock.lock()
                 let cached = bodyCache, failure = bodyFailure
                 lifecycleLock.unlock()
-                let body = cached.flatMap { timestamp >= $0.timestamp && timestamp - $0.timestamp <= 0.75 ? $0 : nil }
+                let effectiveBodyHz = forceHigh ? max(0, config.bodyHertz) : max(0, nextRates.bodyHertz)
+                let bodyTTL = effectiveBodyHz > 0 ? max(0.75, 2.2 / effectiveBodyHz) : 0.75
+                let body = cached.flatMap { timestamp >= $0.timestamp && timestamp - $0.timestamp <= bodyTTL ? $0 : nil }
                 let signature = "\(hash)|\(width)x\(height)|up|face\(faceRequest.revision)|\(bodySignature)"
                 let observation = Observation(timestamp: timestamp, imageSize: ImageSize(Double(width), Double(height)), cameraSignature: signature,
                     faceCount: faces.count, bodyCount: body?.count ?? 0, faceBox: box, faceConfidence: Double(face?.confidence ?? 0),
-                    roll: face?.roll.map { $0.doubleValue * 180 / .pi }, yaw: face?.yaw.map { $0.doubleValue * 180 / .pi },
-                    pitch: face?.pitch.map { $0.doubleValue * 180 / .pi }, joints: body?.joints ?? [:], faceLandmarks: points,
-                    bodyFailureReason: body == nil ? (cached == nil ? failure : "肩部结果过期，暂只用头部") : nil, oral: oralObservation)
+                    roll: smoothed.roll, yaw: smoothed.yaw,
+                    pitch: smoothed.pitch, joints: body?.joints ?? [:], faceLandmarks: points,
+                    bodyFailureReason: body == nil ? (effectiveBodyHz <= 0 ? "离座省电中" : (cached == nil ? failure : "肩部结果过期，暂只用头部")) : nil, oral: oralObservation)
                 guard isCurrent(token, requireCapturing: true) else { return }
                 delivery.submit(AnalysisPacket(generation: token, observation: observation, image: nil,
                     inferenceMilliseconds: (ProcessInfo.processInfo.systemUptime - begun) * 1000,

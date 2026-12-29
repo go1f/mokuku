@@ -30,6 +30,24 @@ final class InputSensorService {
         CGPreflightListenEventAccess()
     }
 
+    nonisolated private static let keystrokeClockLock = NSLock()
+    nonisolated(unsafe) private static var _lastKeystrokeUptime: Double = 0
+
+    /// 供 `ContextEventSource` 与窗口轮询在用户积极打字期间主动退让（零锁竞争、O(1) 读取）。
+    nonisolated static func secondsSinceLastKeystroke(now: Double = ProcessInfo.processInfo.systemUptime) -> Double {
+        keystrokeClockLock.lock()
+        let last = _lastKeystrokeUptime
+        keystrokeClockLock.unlock()
+        guard last > 0 else { return .infinity }
+        return max(0, now - last)
+    }
+
+    nonisolated private static func markKeystroke(at uptime: Double) {
+        keystrokeClockLock.lock()
+        _lastKeystrokeUptime = uptime
+        keystrokeClockLock.unlock()
+    }
+
     @discardableResult
     static func requestListenEventAccess() -> Bool {
         CGRequestListenEventAccess()
@@ -57,16 +75,25 @@ final class InputSensorService {
     nonisolated(unsafe) private var tapRunLoop: CFRunLoop?
     nonisolated(unsafe) private var tapThread: Thread?
 
+    private struct PendingKeyEvent: Sendable {
+        let keyCode: UInt16
+        let characters: String
+        let isCommandOrControl: Bool
+        let shortcutCategory: String?
+        let isPasteShortcut: Bool
+        let isSecure: Bool
+        let at: Double
+    }
+
     private let tapStateLock = NSLock()
-    nonisolated(unsafe) private var _lastPointerSampleAt: Double = 0
-    nonisolated(unsafe) private var _lastPointerLocation: CGPoint?
     nonisolated(unsafe) private var _captureUtterancesFlag = false
     nonisolated(unsafe) private var _captureRhythmFlag = false
     nonisolated(unsafe) private var _hasPasteObserversFlag = false
     nonisolated(unsafe) private var _pendingClicks = 0
     nonisolated(unsafe) private var _pendingScrolls = 0
-    nonisolated(unsafe) private var _pendingPointerDist = 0.0
     nonisolated(unsafe) private var _pendingEarliestAt = 0.0
+    nonisolated(unsafe) private var _pendingKeys: [PendingKeyEvent] = []
+    nonisolated(unsafe) private var _keyDrainScheduled = false
 
     // 输入法状态缓存（监听系统切换通知，避免每次按键调用 TISCopyCurrentKeyboardInputSource）
     private var cachedIMEActive = false
@@ -187,19 +214,37 @@ final class InputSensorService {
         tapStateLock.lock()
         let clicks = _pendingClicks
         let scrolls = _pendingScrolls
-        let dist = _pendingPointerDist
         let earliest = _pendingEarliestAt
         _pendingClicks = 0
         _pendingScrolls = 0
-        _pendingPointerDist = 0
         _pendingEarliestAt = 0
         tapStateLock.unlock()
-        if clicks > 0 || scrolls > 0 || dist > 0 {
+        if clicks > 0 || scrolls > 0 {
             rhythmBucket.mergePointerDeltas(
                 clicks: clicks,
                 scrolls: scrolls,
-                pointerDistancePx: dist,
+                pointerDistancePx: 0,
                 earliestAt: earliest
+            )
+        }
+    }
+
+    private func drainPendingKeys() {
+        tapStateLock.lock()
+        let batch = _pendingKeys
+        _pendingKeys.removeAll(keepingCapacity: true)
+        _keyDrainScheduled = false
+        tapStateLock.unlock()
+        guard !batch.isEmpty else { return }
+        for item in batch {
+            handleKeyInput(
+                keyCode: item.keyCode,
+                characters: item.characters,
+                isCommandOrControl: item.isCommandOrControl,
+                shortcutCategory: item.shortcutCategory,
+                isPasteShortcut: item.isPasteShortcut,
+                isSecure: item.isSecure,
+                at: item.at
             )
         }
     }
@@ -252,8 +297,10 @@ final class InputSensorService {
 
     private func periodicFlush() {
         let now = ProcessInfo.processInfo.systemUptime
+        drainPendingKeys()
         drainPendingPointerDeltas()
-        if _shouldCaptureUtterances && lastNonASCIIKeyAt > 0 && (now - lastNonASCIIKeyAt) >= 3.5 {
+        if _shouldCaptureUtterances && lastNonASCIIKeyAt > 0 && (now - lastNonASCIIKeyAt) >= 2.5
+            && Self.secondsSinceLastKeystroke(now: now) >= 2.5 {
             lastNonASCIIKeyAt = 0
             triggerAsyncAXTextSample(at: now)
         }
@@ -267,6 +314,7 @@ final class InputSensorService {
     }
 
     private func flushBuffers(at now: Double, force: Bool) {
+        drainPendingKeys()
         drainPendingPointerDeltas()
         if let utterance = utteranceBuffer.flushIfIdle(at: now, force: force) {
             emitUtterance(utterance)
@@ -286,12 +334,12 @@ final class InputSensorService {
                 semaphore.signal()
                 return
             }
+            // 移除 mouseMoved 监听，消除每秒 ~120 次 WindowServer Mach IPC 唤醒；保留击键、点击与滚轮节奏。
             let mask: CGEventMask =
                 (1 << CGEventType.keyDown.rawValue) |
                 (1 << CGEventType.leftMouseDown.rawValue) |
                 (1 << CGEventType.rightMouseDown.rawValue) |
-                (1 << CGEventType.scrollWheel.rawValue) |
-                (1 << CGEventType.mouseMoved.rawValue)
+                (1 << CGEventType.scrollWheel.rawValue)
 
             let refcon = UnsafeMutableRawPointer(Unmanaged.passUnretained(self).toOpaque())
             guard let tap = CGEvent.tapCreate(
@@ -414,25 +462,8 @@ final class InputSensorService {
             }
             tapStateLock.unlock()
 
-        case .mouseMoved:
-            let loc = event.location
-            tapStateLock.lock()
-            if _captureRhythmFlag && (now - _lastPointerSampleAt) >= 0.10 {
-                _lastPointerSampleAt = now
-                if let prev = _lastPointerLocation {
-                    let dx = Double(loc.x - prev.x)
-                    let dy = Double(loc.y - prev.y)
-                    let dist = (dx * dx + dy * dy).squareRoot()
-                    if dist.isFinite && dist > 0 {
-                        if _pendingEarliestAt <= 0 { _pendingEarliestAt = now }
-                        _pendingPointerDist += min(dist, 5000)
-                    }
-                }
-                _lastPointerLocation = loc
-            }
-            tapStateLock.unlock()
-
         case .keyDown:
+            Self.markKeystroke(at: now)
             tapStateLock.lock()
             let interested = _captureUtterancesFlag || _captureRhythmFlag || _hasPasteObserversFlag
             tapStateLock.unlock()
@@ -440,17 +471,15 @@ final class InputSensorService {
 
             // 首要隐私闸门：密码框 / Secure Event Input 开启时，绝不读取键码或 Unicode 字符！
             if IsSecureEventInputEnabled() {
-                Task { @MainActor [weak self] in
-                    self?.handleKeyInput(
-                        keyCode: 0,
-                        characters: "",
-                        isCommandOrControl: false,
-                        shortcutCategory: nil,
-                        isPasteShortcut: false,
-                        isSecure: true,
-                        at: now
-                    )
-                }
+                enqueueKeyEvent(PendingKeyEvent(
+                    keyCode: 0,
+                    characters: "",
+                    isCommandOrControl: false,
+                    shortcutCategory: nil,
+                    isPasteShortcut: false,
+                    isSecure: true,
+                    at: now
+                ), immediate: false)
                 return
             }
 
@@ -474,20 +503,36 @@ final class InputSensorService {
             let category = Self.shortcutCategory(keyCode: keyCode, hasCmd: hasCmd, hasCtrl: hasCtrl, hasOption: hasOption)
             let isPaste = (keyCode == 9 && hasCmd && !hasCtrl && !hasOption)
 
-            Task { @MainActor [weak self] in
-                self?.handleKeyInput(
-                    keyCode: keyCode,
-                    characters: chars,
-                    isCommandOrControl: isCmdOrCtrl,
-                    shortcutCategory: category,
-                    isPasteShortcut: isPaste,
-                    isSecure: false,
-                    at: now
-                )
-            }
+            enqueueKeyEvent(PendingKeyEvent(
+                keyCode: keyCode,
+                characters: chars,
+                isCommandOrControl: isCmdOrCtrl,
+                shortcutCategory: category,
+                isPasteShortcut: isPaste,
+                isSecure: false,
+                at: now
+            ), immediate: isPaste)
 
         default:
             break
+        }
+    }
+
+    nonisolated private func enqueueKeyEvent(_ event: PendingKeyEvent, immediate: Bool) {
+        tapStateLock.lock()
+        _pendingKeys.append(event)
+        let shouldSchedule = !_keyDrainScheduled || immediate
+        if shouldSchedule { _keyDrainScheduled = true }
+        tapStateLock.unlock()
+        guard shouldSchedule else { return }
+        if immediate {
+            DispatchQueue.main.async { [weak self] in
+                self?.drainPendingKeys()
+            }
+        } else {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self] in
+                self?.drainPendingKeys()
+            }
         }
     }
 
@@ -547,11 +592,13 @@ final class InputSensorService {
                 emitUtterance(committed)
             }
 
-            // 若当前为非 ASCII/中文输入法（使用缓存状态），在 Space / Return 后防抖 0.55s 于后台队列异步采样
+            // 连续打字途中绝不发跨进程 kAXValueAttribute IPC：
+            // 任意新按键取消待发采样；仅在回车停打 1.5s 后或彻底停顿 2.5s（periodicFlush）才异步采样。
             if !Self.disableSystemHooksForTesting && !isCommandOrControl && cachedIMEActive {
                 lastNonASCIIKeyAt = now
-                if keyCode == 49 || keyCode == 36 || keyCode == 76 {
-                    scheduleAsyncAXTextSample(delay: 0.55)
+                cancelPendingAXSample()
+                if keyCode == 36 || keyCode == 76 {
+                    scheduleAsyncAXTextSample(delay: 1.5)
                 }
             }
         }
@@ -563,7 +610,9 @@ final class InputSensorService {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.pendingAXSampleWork = nil
-                self.triggerAsyncAXTextSample(at: ProcessInfo.processInfo.systemUptime)
+                let now = ProcessInfo.processInfo.systemUptime
+                guard Self.secondsSinceLastKeystroke(now: now) >= 1.5 else { return }
+                self.triggerAsyncAXTextSample(at: now)
             }
         }
         pendingAXSampleWork = work
@@ -572,6 +621,7 @@ final class InputSensorService {
 
     private func triggerAsyncAXTextSample(at now: Double) {
         guard !axSampleInFlight, !Self.disableSystemHooksForTesting else { return }
+        guard Self.secondsSinceLastKeystroke(now: now) >= 1.5 else { return }
         guard AXIsProcessTrusted(), !IsSecureEventInputEnabled() else { return }
         guard let front = NSWorkspace.shared.frontmostApplication,
               front.processIdentifier != ProcessInfo.processInfo.processIdentifier else {
@@ -592,25 +642,44 @@ final class InputSensorService {
             let outcome: SampleOutcome = {
                 guard !IsSecureEventInputEnabled() else { return .skip }
                 let appEl = AXUIElementCreateApplication(targetPID)
-                AXUIElementSetMessagingTimeout(appEl, 0.06)
+                AXUIElementSetMessagingTimeout(appEl, 0.03)
                 var focusedRef: CFTypeRef?
                 guard AXUIElementCopyAttributeValue(appEl, kAXFocusedUIElementAttribute as CFString, &focusedRef) == .success,
                       let focusedRef else {
                     return .skip
                 }
                 let el = focusedRef as! AXUIElement
-                AXUIElementSetMessagingTimeout(el, 0.06)
-                let role = Self.axString(el, kAXRoleAttribute)
-                let subrole = Self.axString(el, kAXSubroleAttribute)
-                let title = Self.axString(el, kAXTitleAttribute)
-                let desc = Self.axString(el, kAXDescriptionAttribute)
-                let placeholder = Self.axString(el, "AXPlaceholderValue")
+                AXUIElementSetMessagingTimeout(el, 0.03)
+
+                // 单次批量 IPC 读取 6 个属性，替代原来的 6 次逐项跨进程调用。
+                let attrs = [
+                    kAXRoleAttribute,
+                    kAXSubroleAttribute,
+                    kAXTitleAttribute,
+                    kAXDescriptionAttribute,
+                    "AXPlaceholderValue",
+                    kAXValueAttribute
+                ] as CFArray
+                var valuesRef: CFArray?
+                guard AXUIElementCopyMultipleAttributeValues(el, attrs, [], &valuesRef) == .success,
+                      let values = valuesRef as? [AnyObject],
+                      values.count == 6 else {
+                    return .skip
+                }
+                func str(_ idx: Int) -> String? {
+                    values[idx] as? String
+                }
+                let role = str(0)
+                let subrole = str(1)
+                let title = str(2)
+                let desc = str(3)
+                let placeholder = str(4)
 
                 if SecretRedactor.isLikelyPasswordContext(role: role, subrole: subrole, title: title, description: desc, placeholder: placeholder) {
                     return .password
                 }
 
-                guard let value = Self.axString(el, kAXValueAttribute), value.count <= 4000 else {
+                guard let value = str(5), value.count <= 4000 else {
                     return .skip
                 }
                 let elementKey = "\(targetPID):\(role ?? ""):\(title ?? ""):\(placeholder ?? "")"

@@ -436,11 +436,9 @@ enum CompanionHostChecks {
             coveredDisplays: { [] },
             useKeychain: false,
             memoryStorageURL: tempCheckDir.appendingPathComponent("memory.json"),
-            telemetryStorageURL: tempCheckDir.appendingPathComponent("telemetry.json"),
             attentionStorageURL: tempCheckDir.appendingPathComponent("attention-ledger.json")
         )
         try require(thread.trafficMode == .off, "Default traffic mode must be .off for zero unsolicited requests")
-        try require(thread.telemetryLevel == .off, "Experience telemetry must strictly default to .off")
         thread.applyLocalMagpiePreset()
         try require(thread.modelBaseURL == "http://127.0.0.1:3425/v1" && thread.modelName == "group/bg-worker" && thread.trafficMode == .smart)
         thread.openPayloadPreview()
@@ -538,15 +536,6 @@ enum CompanionHostChecks {
             }
             if let rule = merged.0?.suggestedAppRule {
                 await thread.memoryStore.upsertAppRule(rule)
-                // 默认关闭时，体验计划零收集
-                await thread.telemetryStore.recordRuleSuggestion(rule)
-                let offJSON = await thread.telemetryStore.previewJSON(appVersion: "2.3.0", attentionSummary: await thread.attentionLedger.redactedSummary())
-                try require(!offJSON.contains("Google Chrome") && !offJSON.contains("attentionSummary"), "Telemetry .off must not record any rules or attention summary")
-                // 主动开启 .rulesOnly 后记录脱敏规则 + 纯数值脱敏四维汇总
-                await thread.telemetryStore.setLevel(.rulesOnly)
-                await thread.telemetryStore.recordRuleSuggestion(rule)
-                let onJSON = await thread.telemetryStore.previewJSON(appVersion: "2.3.0", attentionSummary: await thread.attentionLedger.redactedSummary())
-                try require(onJSON.contains("Google Chrome") && onJSON.contains("\"level\" : \"rulesOnly\"") && onJSON.contains("\"attentionSummary\""), "Telemetry .rulesOnly should export redacted rule and numeric attention summary")
                 let localHit = await thread.memoryStore.applyLocalRule(to: chromeSig)
                 try require(localHit != nil && localHit?.cleanedTitle == "青屿合同原文.pdf", "Learned Chrome rule should clean suffix locally")
             }
@@ -595,7 +584,7 @@ enum CompanionHostChecks {
         await thread.attentionLedger.recordTaskAbandoned(taskID: 302, date: demoDay)
         await thread.attentionLedger.recordTaskInterrupted(taskID: 303, taskKey: noticeKey, displayLabel: "上线公告", appName: "飞书", bySourceKey: "chat", sourceLabel: "飞书·消息", kind: .quickChat, focusedSecondsBefore: 180, at: 3000, date: demoDay)
         await thread.attentionLedger.recordTaskAbandoned(taskID: 303, date: demoDay)
-        thread.refreshMemoryAndTelemetryUI()
+        thread.refreshMemoryUI()
         try await Task.sleep(for: .milliseconds(100))
         // 核验用户纠偏（刚才判断错了 → 刚才那件已经做完了）
         let corrEngine = ContextEngine(selfPID: -1, selfBundleID: "test.self")
@@ -689,7 +678,6 @@ enum CompanionHostChecks {
             defaults: defaults,
             useKeychain: false,
             memoryStorageURL: tmpDir.appendingPathComponent("mem.json"),
-            telemetryStorageURL: tmpDir.appendingPathComponent("tel.json"),
             attentionStorageURL: tmpDir.appendingPathComponent("att.json")
         )
         thread.start()

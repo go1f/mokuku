@@ -203,4 +203,84 @@ public enum ChronicleDigestBuilder {
         if single.count <= limit { return single }
         return String(single.prefix(max(1, limit - 1))) + "…"
     }
+
+    /// 过滤未上屏残缺拼音碎片（如 "yiqi"、"fansikan"、"hi zuo ok"）、URL 与裸路径，仅保留有语义价值的焦点摘录。
+    public static func isMeaningfulHighlight(_ raw: String) -> Bool {
+        let text = raw
+            .replacingOccurrences(of: "\r", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard text.count >= 4 else { return false }
+        let lower = text.lowercased()
+        if lower.hasPrefix("http://") || lower.hasPrefix("https://") || lower.hasPrefix("/") || lower.hasPrefix("~/") {
+            return false
+        }
+
+        var cjkCount = 0
+        var hasLetter = false
+        var hasUpper = false
+        var hasLower = false
+        var hasTechSymbol = false
+        var allASCIIWordOrSpace = true
+        var spaceCount = 0
+
+        for scalar in text.unicodeScalars {
+            let v = scalar.value
+            if (0x4E00...0x9FFF).contains(v) || (0x3400...0x4DBF).contains(v) {
+                cjkCount += 1
+                allASCIIWordOrSpace = false
+                continue
+            }
+            if scalar == " " || scalar == "\t" {
+                spaceCount += 1
+                continue
+            }
+            if (0x61...0x7A).contains(v) {
+                hasLetter = true
+                hasLower = true
+                continue
+            }
+            if (0x30...0x39).contains(v) {
+                continue
+            }
+            allASCIIWordOrSpace = false
+            if (0x41...0x5A).contains(v) {
+                hasLetter = true
+                hasUpper = true
+            } else if "._-/:(#".unicodeScalars.contains(scalar) {
+                hasTechSymbol = true
+            }
+        }
+
+        if cjkCount >= 2 { return true }
+        if !hasLetter && cjkCount == 0 { return false }
+        if (hasTechSymbol || (hasUpper && hasLower)) && text.count >= 6 { return true }
+        if allASCIIWordOrSpace {
+            return text.count >= 14 && spaceCount >= 2
+        }
+        return cjkCount >= 1 && text.count >= 4
+    }
+
+    /// 兼容解析 V2.5–V2.6 历史 `body_state` 的 `bodyText`（形如 `"seated=1.00 roll=-2.1° shoulder=+0.8° strain=15s"`）。
+    public static func parseLegacyBodyMetrics(from bodyText: String) -> (roll: Double?, shoulder: Double?, strainSeconds: Double?) {
+        func extract(_ key: String) -> Double? {
+            guard let range = bodyText.range(of: key) else { return nil }
+            let tail = bodyText[range.upperBound...]
+            var numStr = ""
+            for ch in tail {
+                if ch.isNumber || ch == "." || ((ch == "-" || ch == "+") && numStr.isEmpty) {
+                    numStr.append(ch)
+                } else {
+                    break
+                }
+            }
+            guard let val = Double(numStr), val.isFinite else { return nil }
+            return val
+        }
+        return (
+            roll: extract("roll="),
+            shoulder: extract("shoulder="),
+            strainSeconds: extract("strain=")
+        )
+    }
 }

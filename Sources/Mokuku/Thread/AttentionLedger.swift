@@ -155,25 +155,6 @@ struct FourLensSummary: Equatable, Sendable {
     )
 }
 
-/// 纯数值与通用类别脱敏汇总，绝不含任何窗口标题、人名、路径或应用内敏感内容。
-struct RedactedAttentionSummary: Codable, Equatable, Sendable {
-    let activeMinutes: Int
-    let totalInterruptions: Int
-    let topInterruptionKind: String
-    let topInterruptionShare: Double
-    let medianResumptionSecondsByKind: [String: Int]
-    let overallAbandonmentRate: Double
-
-    static let empty = RedactedAttentionSummary(
-        activeMinutes: 0,
-        totalInterruptions: 0,
-        topInterruptionKind: "none",
-        topInterruptionShare: 0,
-        medianResumptionSecondsByKind: [:],
-        overallAbandonmentRate: 0
-    )
-}
-
 // MARK: - 纯本地四轨正交注意力观测账本（14 天滚动，0o600 原子落盘）
 
 actor AttentionLedger {
@@ -663,51 +644,6 @@ actor AttentionLedger {
         )
     }
 
-    func redactedSummary(date: Date = Date()) -> RedactedAttentionSummary {
-        let key = Self.dayKey(for: date)
-        guard let ledger = days[key] else { return .empty }
-
-        let totalSeconds = ledger.durations.values.reduce(0.0) { $0 + $1.totalSeconds }
-        var countsByKind: [String: Int] = [:]
-        var totalInterruptions = 0
-        for bucket in ledger.interruptions.values {
-            countsByKind[bucket.kind.rawValue, default: 0] += bucket.eventCount
-            totalInterruptions += bucket.eventCount
-        }
-        let topKindEntry = countsByKind.max { $0.value < $1.value }
-        let topKind = topKindEntry?.key ?? "none"
-        let topShare = totalInterruptions > 0
-            ? ((Double(topKindEntry?.value ?? 0) / Double(totalInterruptions)) * 1000).rounded() / 1000
-            : 0
-
-        var lagsByKind: [String: [Double]] = [:]
-        for bucket in ledger.resumptions.values {
-            lagsByKind[bucket.kind.rawValue, default: []].append(contentsOf: bucket.lagsSeconds)
-        }
-        var medianByKind: [String: Int] = [:]
-        for (kind, lags) in lagsByKind {
-            if let med = Self.median(of: lags) {
-                medianByKind[kind] = Int(med.rounded())
-            }
-        }
-
-        let totalAbandoned = ledger.survivals.values.reduce(0) { $0 + $1.abandonedCount }
-        let totalResumed = ledger.survivals.values.reduce(0) { $0 + $1.resumedCount }
-        let denom = totalAbandoned + totalResumed
-        let abandonRate = denom > 0
-            ? ((Double(totalAbandoned) / Double(denom)) * 1000).rounded() / 1000
-            : 0
-
-        return RedactedAttentionSummary(
-            activeMinutes: Int((totalSeconds / 60.0).rounded()),
-            totalInterruptions: totalInterruptions,
-            topInterruptionKind: topKind,
-            topInterruptionShare: topShare,
-            medianResumptionSecondsByKind: medianByKind,
-            overallAbandonmentRate: abandonRate
-        )
-    }
-
     func clearAll() {
         days.removeAll()
         lastInterruptionMonoBySource.removeAll()
@@ -900,7 +836,7 @@ extension AttentionLedger {
             return false
         }
 
-        // 用例 5：0o600 持久化重载、强脱敏不含任务标题、clearAll 清空
+        // 用例 5：0o600 持久化重载与 clearAll 清空
         guard let attrs = try? fm.attributesOfItem(atPath: url.path),
               let mode = attrs[.posixPermissions] as? NSNumber,
               (mode.intValue & 0o777) == 0o600 else {
@@ -909,15 +845,6 @@ extension AttentionLedger {
         let reloaded = AttentionLedger(storageURL: url)
         let sr = await reloaded.todaySummary(date: day)
         guard sr.todayActiveMinutes == 240, sr.todayInterruptionCount == 32 else { return false }
-
-        let redacted = await l4.redactedSummary(date: day)
-        guard let redactedData = try? SecureJSONStorage.encode(redacted),
-              let redactedText = String(data: redactedData, encoding: .utf8),
-              !redactedText.contains("上线公告"),
-              !redactedText.contains("周报"),
-              abs(redacted.overallAbandonmentRate - (2.0 / 3.0)) < 0.01 else {
-            return false
-        }
 
         await reloaded.clearAll()
         let cleared = await reloaded.todaySummary(date: day)

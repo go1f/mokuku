@@ -14,6 +14,12 @@ final class ExternalOutputCollector: @unchecked Sendable {
     private static let sensitiveNameFragments = [
         "credential", "secret", "token", "key", "auth", "env", "attachment", "cookie", "password", "keychain"
     ]
+    private static let excludedSessionDirNames: Set<String> = [
+        "cache", "caches", "storage", "storages", "tempmediastorage",
+        "logs", "log", "tmp", "temp", "blobs", "backup", "backups",
+        "integrations", "kuku-tools", "kuku-topic-index",
+        "plugins", "skills", "bin", "lib", "node_modules", "models", "state", "config"
+    ]
 
     private let queue = DispatchQueue(label: "com.kojyufu.mokuku.chronicle.l5", qos: .utility)
     private let lock = NSLock()
@@ -185,7 +191,9 @@ final class ExternalOutputCollector: @unchecked Sendable {
             for item in items.prefix(80) {
                 let name = item.lastPathComponent
                 let lower = name.lowercased()
-                if Self.sensitiveNameFragments.contains(where: { lower.contains($0) }) {
+                if Self.sensitiveNameFragments.contains(where: { lower.contains($0) }) ||
+                   Self.excludedSessionDirNames.contains(lower) ||
+                   lower.hasPrefix("temp") || lower.hasPrefix("cache") {
                     continue
                 }
                 guard let vals = try? item.resourceValues(forKeys: [.isDirectoryKey, .contentModificationDateKey]),
@@ -286,6 +294,9 @@ final class ExternalOutputCollector: @unchecked Sendable {
             try fm.createDirectory(at: aiDir, withIntermediateDirectories: true)
             try fm.createDirectory(at: aiDir.appendingPathComponent("session-alpha", isDirectory: true), withIntermediateDirectories: true)
             try fm.createDirectory(at: aiDir.appendingPathComponent("attachments", isDirectory: true), withIntermediateDirectories: true)
+            try fm.createDirectory(at: aiDir.appendingPathComponent("cache", isDirectory: true), withIntermediateDirectories: true)
+            try fm.createDirectory(at: aiDir.appendingPathComponent("storages", isDirectory: true), withIntermediateDirectories: true)
+            try fm.createDirectory(at: aiDir.appendingPathComponent("tempmediaStorage", isDirectory: true), withIntermediateDirectories: true)
             try Data("topsecret".utf8).write(to: aiDir.appendingPathComponent("auth-token.json"))
 
             func runGit(_ args: [String]) throws {
@@ -331,7 +342,10 @@ final class ExternalOutputCollector: @unchecked Sendable {
               !commits[0].title.contains("sk-proj-1234567890"),
               sessions.count == 1,
               sessions[0].title.contains("session-alpha"),
-              !sessions.contains(where: { $0.title.contains("attachments") || $0.title.contains("auth-token") }) else {
+              !sessions.contains(where: {
+                  $0.title.contains("attachments") || $0.title.contains("auth-token") ||
+                  $0.title.contains("cache") || $0.title.contains("storages") || $0.title.contains("tempmediaStorage")
+              }) else {
             return false
         }
 

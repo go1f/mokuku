@@ -522,7 +522,7 @@ final class DiagnosticModel: ObservableObject {
             nextJawCheck = nil
             clearDeferredJawNudge()
         }
-        if let timestamp = frame?.observation.timestamp, now - timestamp > 1 {
+        if let timestamp = frame?.observation.timestamp, now - timestamp > 1.8 {
             clearCurrentObservation()
             analysisHz = 0
             applyReminderResult(reminderEngine.observe(ReminderInput(timestamp: now, contextID: "stale",
@@ -614,7 +614,8 @@ final class DiagnosticModel: ObservableObject {
                 || settings.oralPoseMonitoring || oralSamples.isRecording || collector != nil,
             needsPreviewImage: renderingImageRequested,
             needsFaceLandmarks: renderingSkeletonRequested,
-            allowPermissionPrompt: true
+            allowPermissionPrompt: true,
+            forceHighCadence: renderingImageRequested || renderingSkeletonRequested || collector != nil || oralSamples.isRecording || diagnosticRun
         )
     }
     private func configureCameraAnalysis() {

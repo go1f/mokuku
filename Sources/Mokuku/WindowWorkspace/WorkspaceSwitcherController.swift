@@ -464,6 +464,8 @@ final class WorkspaceSwitcherController: ObservableObject {
 
         pollTimer = Timer.scheduledTimer(withTimeInterval: 5.0, repeats: true) { [weak self] _ in
             Task { @MainActor in
+                // 用户积极打字期间主动跳过后台 AX 窗口轮询，避免干扰前台输入法与编辑器主线程。
+                guard InputSensorService.secondsSinceLastKeystroke() >= 2.0 else { return }
                 self?.sampleCurrentFocus()
                 self?.scheduleWindowSnapshotRefresh(debounceSeconds: 0)
             }

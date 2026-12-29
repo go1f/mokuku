@@ -45,6 +45,7 @@ struct ChecksMain {
         let banners = BannerChecks()
         let workspaceClipboard = WorkspaceClipboardChecks()
         let chronicleInput = ChronicleInputChecks()
+        let adaptiveVision = AdaptiveVisionChecks()
         let checks: [(String, () throws -> Void)] = [
             ("pixel angle and endpoint order", suite.testNonSquareImageShoulderAngleAndEndpointOrder),
             ("shoulder angle wrap", suite.testShoulderDeviationWrapsAcrossNinetyDegrees),
@@ -169,7 +170,12 @@ struct ChecksMain {
             ("utterance buffer lifecycle and IME commit", chronicleInput.utteranceBufferLifecycle),
             ("input rhythm 30s aggregation", chronicleInput.inputRhythmAggregation),
             ("hidden bubble cadence gate", chronicleInput.hiddenBubbleCadence),
-            ("daily digest markdown builder", chronicleInput.dailyDigestBuilder)
+            ("daily digest markdown builder", chronicleInput.dailyDigestBuilder),
+            ("one euro filter smoothing and responsiveness", adaptiveVision.testOneEuroFilterSmoothingAndResponsiveness),
+            ("one euro filter wrap gap and nan", adaptiveVision.testOneEuroFilterWrapGapAndNaN),
+            ("pose signal smoother nil resets channel", adaptiveVision.testPoseSignalSmootherNilResetsChannelOnly),
+            ("adaptive vision cadence transitions", adaptiveVision.testAdaptiveVisionCadenceTransitions),
+            ("digest highlight filter and legacy body parse", adaptiveVision.testDigestHighlightAndLegacyBodyParsing)
         ]
         for (name, check) in checks { try check(); print("PASS: \(name)") }
         print("\(checks.count) / \(checks.count) core checks passed")

@@ -170,8 +170,8 @@ enum MokukuApp {
         if CommandLine.arguments.contains("--chronicle") {
             ChronicleCLI.run(CommandLine.arguments)
         }
-        if CommandLine.arguments.count > 1, ["--hud-record", "--hud-replay", "--hud-check"].contains(CommandLine.arguments[1]) {
-            HUDDiagnosticCLI.run(CommandLine.arguments)
+        if CommandLine.arguments.contains("--vision-body-probe") {
+            DiagnosticsChecks.visionBodyProbe(args: CommandLine.arguments)
             return
         }
         if CommandLine.arguments.contains("--companion-host-check") { CompanionHostChecks.run(); return }
