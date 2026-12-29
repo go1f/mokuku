@@ -120,6 +120,48 @@ struct ChronicleInputChecks {
         try expect(gate.shouldShow(taskID: 2, waitedSeconds: 30, protectedInterruption: true, at: 550), "Interruption wait >= 25s allowed after cooldown")
     }
 
+    func dailyDigestBuilder() throws {
+        let empty = ChronicleDigestBuilder.buildMarkdown(ChronicleDigestInput(day: "2026-12-30"))
+        try expect(empty.contains("2026-12-30"), "Digest must include day header")
+        try expect(empty.contains("当日无坐姿采样") && empty.contains("当日无应用切换记录") && empty.contains("当日无 Git 提交"), "Empty digest should emit clean fallbacks")
+        try expect(empty.utf8.count <= 2400, "Empty digest must respect byte budget")
+
+        let hugeCommits = (1...30).map { i in
+            ChronicleDigestInput.GitCommitItem(repo: "mokuku-very-long-repo-\(i)", subject: String(repeating: "修复性能与体验问题", count: 6), shortHash: "abcdef\(i)")
+        }
+        let rich = ChronicleDigestInput(
+            day: "2026-12-30",
+            totalEvents: 420,
+            totalKeyframes: 12,
+            postureSamples: 60,
+            seatedRatio: 0.85,
+            strainMinutes: 4.5,
+            medianHeadRollDeg: -1.8,
+            medianShoulderTiltDeg: 0.7,
+            keystrokes: 3200,
+            backspaces: 160,
+            mouseClicks: 540,
+            scrollEvents: 900,
+            secureBlockedEvents: 8,
+            utteranceCount: 42,
+            clipboardCount: 19,
+            highlights: ["修复活动监视器误报", "整理 V2.6 每日切片结构"],
+            topApps: [
+                .init(appName: "Xcode", minutes: 95.5, eventCount: 30),
+                .init(appName: "Google Chrome", minutes: 42.0, eventCount: 45)
+            ],
+            gitCommits: hugeCommits,
+            aiSessions: [.init(source: "dsh", title: "规划 V2.6 外部产出钩子")]
+        )
+        let md = ChronicleDigestBuilder.buildMarkdown(rich, maxBytes: 2400)
+        try expect(md.contains("## L1 身体与坐姿") && md.contains("85%"), "Rich digest must contain L1 section")
+        try expect(md.contains("Xcode: 95.5 min"), "Rich digest must contain L2 app summary")
+        try expect(md.contains("## L3 输入节奏与剪贴板") && md.contains("5.0%"), "Rich digest must contain L3 backspace ratio")
+        try expect(md.contains("### 近期焦点摘录") && md.contains("修复活动监视器误报"), "Rich digest must contain highlights")
+        try expect(md.contains("## L5 外部产出") && md.contains("Git 提交"), "Rich digest must contain L5 section")
+        try expect(md.utf8.count <= 2400, "Rich digest must strictly stay within 2400 bytes, got \(md.utf8.count)")
+    }
+
     private struct Failure: LocalizedError {
         let message: String
         init(_ message: String) { self.message = message }

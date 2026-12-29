@@ -15,7 +15,7 @@ final class WorkspaceSwitcherPanelController {
     func show(activateForTyping: Bool) {
         guard let controller else { return }
         if panel == nil {
-            let p = FocusableFloatingPanel(size: NSSize(width: 620, height: 390))
+            let p = FocusableFloatingPanel(size: NSSize(width: 660, height: 484))
             p.onResignKey = { [weak controller] in
                 Task { @MainActor in
                     guard let controller, controller.isSearchActive else { return }
@@ -32,7 +32,7 @@ final class WorkspaceSwitcherPanelController {
             ?? NSScreen.main
             ?? NSScreen.screens.first
         let desiredHeight = computeHeight(for: controller.filteredItems.count)
-        panel.setContentSize(NSSize(width: 620, height: desiredHeight))
+        panel.setContentSize(NSSize(width: 660, height: desiredHeight))
         if let targetScreen {
             panel.positionCentered(on: targetScreen)
         }
@@ -59,8 +59,8 @@ final class WorkspaceSwitcherPanelController {
     }
 
     private func computeHeight(for itemCount: Int) -> CGFloat {
-        let clamped = max(2, min(8, itemCount))
-        return CGFloat(58 + clamped * 44 + 28)
+        let clamped = max(2, min(7, itemCount))
+        return CGFloat(48 + clamped * 58 + 30)
     }
 
     private func installLocalKeyMonitor() {
@@ -175,7 +175,7 @@ private struct WorkspaceSwitcherView: View {
             } else {
                 ScrollViewReader { proxy in
                     ScrollView {
-                        LazyVStack(spacing: 2) {
+                        LazyVStack(spacing: 3) {
                             ForEach(Array(controller.filteredItems.enumerated()), id: \.element.id) { index, item in
                                 SwitcherRow(item: item, selected: index == controller.selectedIndex)
                                     .id(item.id)
@@ -188,7 +188,7 @@ private struct WorkspaceSwitcherView: View {
                                     }
                             }
                         }
-                        .padding(6)
+                        .padding(8)
                     }
                     .onChange(of: controller.keyboardScrollToken) { _, _ in
                         let idx = controller.selectedIndex
@@ -237,36 +237,61 @@ private struct WorkspaceSwitcherView: View {
     }
 }
 
+@MainActor
+private enum SwitcherIconCache {
+    private static let maxEntries = 128
+    private static var cache: [String: NSImage] = [:]
+
+    static func icon(for bundleID: String) -> NSImage? {
+        guard !bundleID.isEmpty else { return nil }
+        if let cached = cache[bundleID] { return cached }
+        var resolved: NSImage?
+        if let running = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).first,
+           let icon = running.icon {
+            resolved = icon
+        } else if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) {
+            resolved = NSWorkspace.shared.icon(forFile: url.path)
+        }
+        guard let resolved else { return nil }
+        if cache.count >= maxEntries {
+            cache.removeAll(keepingCapacity: true)
+        }
+        cache[bundleID] = resolved
+        return resolved
+    }
+}
+
 private struct SwitcherRow: View {
     let item: SwitcherItem
     let selected: Bool
 
     var body: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 14) {
             appIcon
                 .resizable()
                 .interpolation(.high)
-                .frame(width: 24, height: 24)
+                .frame(width: 40, height: 40)
+                .shadow(color: .black.opacity(0.14), radius: 2, y: 1)
 
-            VStack(alignment: .leading, spacing: 2) {
+            VStack(alignment: .leading, spacing: 2.5) {
                 Text(item.title)
-                    .font(.system(size: 13, weight: selected ? .semibold : .regular))
+                    .font(.system(size: 14.5, weight: selected ? .semibold : .medium))
                     .foregroundStyle(.primary)
                     .lineLimit(1)
                 Text(item.subtitle)
-                    .font(.system(size: 11))
+                    .font(.system(size: 12))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
             }
 
             Spacer(minLength: 8)
 
-            HStack(spacing: 4) {
+            HStack(spacing: 5) {
                 if item.isChromeTab {
                     Text("Tab")
-                        .font(.system(size: 10, weight: .semibold))
+                        .font(.system(size: 10.5, weight: .semibold))
                         .foregroundStyle(selected ? Color.accentColor : .secondary)
-                        .padding(.horizontal, 5)
+                        .padding(.horizontal, 6)
                         .padding(.vertical, 2)
                         .background(
                             Capsule().fill(selected ? Color.accentColor.opacity(0.18) : Color.primary.opacity(0.08))
@@ -274,43 +299,31 @@ private struct SwitcherRow: View {
                 }
                 if !item.displayName.isEmpty {
                     Text(item.displayName)
-                        .font(.system(size: 10, weight: .medium))
+                        .font(.system(size: 10.5, weight: .medium))
                         .foregroundStyle(.secondary)
-                        .padding(.horizontal, 6)
+                        .padding(.horizontal, 6.5)
                         .padding(.vertical, 2)
                         .background(Capsule().fill(Color.primary.opacity(0.07)))
                         .lineLimit(1)
                 }
             }
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 6)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
         .background(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .fill(selected ? Color.accentColor.opacity(0.22) : Color.clear)
         )
         .overlay(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .strokeBorder(selected ? Color.accentColor.opacity(0.45) : Color.clear, lineWidth: 0.75)
         )
     }
 
     private var appIcon: Image {
-        if let nsImage = iconForBundleID(item.bundleID) {
+        if let nsImage = SwitcherIconCache.icon(for: item.bundleID) {
             return Image(nsImage: nsImage)
         }
         return Image(systemName: item.isChromeTab ? "globe" : "macwindow")
-    }
-
-    private func iconForBundleID(_ bundleID: String) -> NSImage? {
-        guard !bundleID.isEmpty else { return nil }
-        if let running = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).first,
-           let icon = running.icon {
-            return icon
-        }
-        if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) {
-            return NSWorkspace.shared.icon(forFile: url.path)
-        }
-        return nil
     }
 }

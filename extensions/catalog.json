@@ -1,10 +1,10 @@
 {
   "schema": 1,
   "extensions": [
-    { "id": "posture", "apiVersion": 1, "version": "2.5.6", "builtIn": true },
-    { "id": "thread", "apiVersion": 1, "version": "2.5.6", "builtIn": true },
-    { "id": "window-workspace", "apiVersion": 1, "version": "2.5.6", "builtIn": true },
-    { "id": "clipboard-history", "apiVersion": 1, "version": "2.5.6", "builtIn": true },
-    { "id": "chronicle", "apiVersion": 1, "version": "2.5.6", "builtIn": true }
+    { "id": "posture", "apiVersion": 1, "version": "2.6.0", "builtIn": true },
+    { "id": "thread", "apiVersion": 1, "version": "2.6.0", "builtIn": true },
+    { "id": "window-workspace", "apiVersion": 1, "version": "2.6.0", "builtIn": true },
+    { "id": "clipboard-history", "apiVersion": 1, "version": "2.6.0", "builtIn": true },
+    { "id": "chronicle", "apiVersion": 1, "version": "2.6.0", "builtIn": true }
   ]
 }

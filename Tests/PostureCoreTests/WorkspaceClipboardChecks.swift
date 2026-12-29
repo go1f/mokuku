@@ -319,6 +319,38 @@ struct WorkspaceClipboardChecks {
         )
         expectEqual(backAtA[0].id, "win:99:1")
         expectEqual(backAtA[SwitcherMRUTracker.initialSelectionIndex(itemCount: backAtA.count)].id, tabs[0].mruKey)
+
+        // V2.6：浏览器标签页浏览态上限 3 个（优先活跃/MRU），其它应用窗口全部保留；搜索仍能命中第 8 个标签页
+        let manyTabsRaw = (1...8).map { idx in
+            "10\u{1F}\(idx)\u{1F}\(idx == 8 ? 1 : 0)\u{1F}Tab \(idx)\u{1F}https://site\(idx).example.com\u{1E}"
+        }.joined()
+        let manyTabs = SwitcherMRUTracker.parseBrowserTabsOutput(manyTabsRaw, browser: .chrome)
+        let appWindows = [
+            SwitcherItem(id: "app:1", title: "Xcode", subtitle: "", appName: "Xcode", bundleID: "com.apple.dt.Xcode", displayName: "", kind: .window(pid: 101, windowNumber: 1, bundleID: "com.apple.dt.Xcode", appName: "Xcode", title: "Xcode", displayName: "", isMinimized: false)),
+            SwitcherItem(id: "app:2", title: "Finder", subtitle: "", appName: "Finder", bundleID: "com.apple.finder", displayName: "", kind: .window(pid: 102, windowNumber: 2, bundleID: "com.apple.finder", appName: "Finder", title: "Finder", displayName: "", isMinimized: false)),
+            SwitcherItem(id: "app:3", title: "Terminal", subtitle: "", appName: "Terminal", bundleID: "com.apple.Terminal", displayName: "", kind: .window(pid: 103, windowNumber: 3, bundleID: "com.apple.Terminal", appName: "Terminal", title: "Terminal", displayName: "", isMinimized: false))
+        ]
+        var capTracker = SwitcherMRUTracker()
+        capTracker.recordChromeTabFocus(key: manyTabs[0].mruKey, at: 900)
+        capTracker.recordChromeTabFocus(key: manyTabs[1].mruKey, at: 800)
+        let fullOrdered = capTracker.buildOrderedItems(
+            windows: appWindows,
+            browserTabs: manyTabs,
+            enabledBrowsers: [.chrome],
+            activeWindowKey: "app:1",
+            activeBrowserTabKeys: [.chrome: manyTabs[7].mruKey],
+            activeAppBundleID: "com.apple.dt.Xcode"
+        )
+        let capped = SwitcherMRUTracker.capBrowserTabs(fullOrdered, maxTotal: 3)
+        expectEqual(capped.count, 6)
+        expectEqual(capped.filter(\.isChromeTab).count, 3)
+        expectEqual(capped.filter { !$0.isChromeTab }.count, 3)
+        // 无分数时活跃标签 Tab 8 应胜出非活跃标签，排在 Tab 1/Tab 2 之后占据第 3 个名额
+        expectTrue(capped.contains(where: { $0.id == manyTabs[0].mruKey }))
+        expectTrue(capped.contains(where: { $0.id == manyTabs[1].mruKey }))
+        expectTrue(capped.contains(where: { $0.id == manyTabs[7].mruKey }))
+        // 模糊搜索从全量列表中仍能找回未进入浏览态前 3 的 Tab 5
+        expectEqual(SwitcherMRUTracker.filter(items: fullOrdered, query: "site5").map(\.id), [manyTabs[4].mruKey])
     }
 
     func switcherGestureQuickTap() throws {

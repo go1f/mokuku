@@ -336,6 +336,7 @@ final class WorkspaceSwitcherController: ObservableObject {
     private var panelRevealWorkItem: DispatchWorkItem?
     private var windowScanWorkItem: DispatchWorkItem?
     private var workspaceObservers: [NSObjectProtocol] = []
+    private var appWindowObservers: [NSObjectProtocol] = []
     private var pollTimer: Timer?
     private var suspensionToken: UUID?
     private var activeGeneration: UInt64 = 0
@@ -345,7 +346,8 @@ final class WorkspaceSwitcherController: ObservableObject {
     private var isHoldMode = false
     private var openPointerLocation: CGPoint = .zero
     private var pointerMovedSinceOpen = false
-    // 纯内存快切会话态：盲按时零 @Published 更新，绝不触发 SwiftUI 重算
+    // 纯内存快切会话态：盲按时零 @Published 更新，绝不触发 SwiftUI 重算；fullOrderedItems 保留全量用于搜索
+    private var fullOrderedItems: [SwitcherItem] = []
     private var sessionItems: [SwitcherItem] = []
     private var sessionSelectedIndex: Int = 0
     private var cachedWindows: [SwitcherItem] = []
@@ -428,6 +430,34 @@ final class WorkspaceSwitcherController: ObservableObject {
             })
         }
 
+        for name in [
+            NSWindow.didBecomeKeyNotification,
+            NSWindow.didBecomeMainNotification,
+        ] {
+            appWindowObservers.append(NotificationCenter.default.addObserver(
+                forName: name,
+                object: nil,
+                queue: .main
+            ) { [weak self] notification in
+                MainActor.assumeIsolated {
+                    guard let self,
+                          let window = notification.object as? NSWindow,
+                          WindowAXController.isStandardMokukuWindow(window) else {
+                        return
+                    }
+                    let myPID = ProcessInfo.processInfo.processIdentifier
+                    let key = "win:\(myPID):\(UInt32(window.windowNumber))"
+                    let now = Date().timeIntervalSinceReferenceDate
+                    let withinCommitGrace = (now - self.lastCommitAt) < 0.15
+                    if !withinCommitGrace || key == self.lastCommittedKey {
+                        self.lastTrackedWindowKey = key
+                        self.lastTrackedWindowPID = myPID
+                        self.mruTracker.recordWindowFocus(key: key, at: now)
+                    }
+                }
+            })
+        }
+
         workspaceService?.setObserver(id: "window-workspace") { [weak self] obs in
             self?.handleWorkspaceObservation(obs)
         }
@@ -485,6 +515,10 @@ final class WorkspaceSwitcherController: ObservableObject {
             nc.removeObserver(obs)
         }
         workspaceObservers.removeAll()
+        for obs in appWindowObservers {
+            NotificationCenter.default.removeObserver(obs)
+        }
+        appWindowObservers.removeAll()
         if let suspensionToken {
             GlobalHotkeyCenter.shared.removeSuspensionObserver(suspensionToken)
             self.suspensionToken = nil
@@ -546,7 +580,7 @@ final class WorkspaceSwitcherController: ObservableObject {
         pointerMovedSinceOpen = false
         gesture.enterStickySearchDirectly()
         query = ""
-        allItems = sessionItems
+        allItems = fullOrderedItems
         filteredItems = sessionItems
         selectedIndex = sessionSelectedIndex
         keyboardScrollToken &+= 1
@@ -636,7 +670,7 @@ final class WorkspaceSwitcherController: ObservableObject {
         openPointerLocation = NSEvent.mouseLocation
         pointerMovedSinceOpen = false
         if !query.isEmpty { query = "" }
-        allItems = sessionItems
+        allItems = fullOrderedItems
         filteredItems = sessionItems
         selectedIndex = sessionSelectedIndex
         keyboardScrollToken &+= 1
@@ -696,7 +730,7 @@ final class WorkspaceSwitcherController: ObservableObject {
         isSearchActive = true
         isPanelShown = true
         if !wasShown {
-            allItems = sessionItems
+            allItems = fullOrderedItems
             filteredItems = sessionItems
             selectedIndex = sessionSelectedIndex
             panelController?.show(activateForTyping: true)
@@ -825,6 +859,7 @@ final class WorkspaceSwitcherController: ObservableObject {
             isPanelShown = false
             isHoldMode = false
             isSearchActive = false
+            fullOrderedItems = []
             sessionItems = []
             sessionSelectedIndex = 0
             gesture.reset()
@@ -861,6 +896,7 @@ final class WorkspaceSwitcherController: ObservableObject {
         isSearchActive = false
         hoveredIndex = nil
         pointerMovedSinceOpen = false
+        fullOrderedItems = []
         sessionItems = []
         sessionSelectedIndex = 0
         if hadPanel || !query.isEmpty {
@@ -950,13 +986,21 @@ final class WorkspaceSwitcherController: ObservableObject {
 
     private func sampleCurrentFocus() {
         guard !WindowWorkspaceExtension.disableSystemHooksForTesting else { return }
-        guard let front = NSWorkspace.shared.frontmostApplication,
-              front.processIdentifier != ProcessInfo.processInfo.processIdentifier else {
-            return
-        }
+        guard let front = NSWorkspace.shared.frontmostApplication else { return }
+        let myPID = ProcessInfo.processInfo.processIdentifier
         let now = Date().timeIntervalSinceReferenceDate
         // 避免刚提交切窗的 150ms 过渡期内，尚未退出的旧前窗把 MRU 分数反向写回更高值
         let withinCommitGrace = (now - lastCommitAt) < 0.15
+        if front.processIdentifier == myPID {
+            if let winKey = WindowAXController.currentMokukuFocusedWindowKey(), winKey != lastTrackedWindowKey {
+                if !withinCommitGrace || winKey == lastCommittedKey {
+                    lastTrackedWindowKey = winKey
+                    lastTrackedWindowPID = myPID
+                    mruTracker.recordWindowFocus(key: winKey, at: now)
+                }
+            }
+            return
+        }
         if !focusSampleInFlight {
             focusSampleInFlight = true
             let pid = front.processIdentifier
@@ -1042,21 +1086,34 @@ final class WorkspaceSwitcherController: ObservableObject {
         }
     }
 
-    /// 盲按快路径：100% 纯内存构建 `sessionItems` / `sessionSelectedIndex`，零同步 IPC、零 @Published 更新
+    /// 盲按快路径：100% 纯内存构建 `fullOrderedItems` / `sessionItems`（浏览器标签页浏览态上限 3 个），零同步 IPC、零 @Published 更新
     private func prepareSessionFast(reverse: Bool) {
-        let windows: [SwitcherItem]
+        let myPID = ProcessInfo.processInfo.processIdentifier
+        var windows: [SwitcherItem]
         if !cachedWindows.isEmpty {
             windows = cachedWindows
         } else if !WindowWorkspaceExtension.disableSystemHooksForTesting {
             let snap = WindowAXController.scanWindowsSnapshot(
                 displays: WindowAXController.currentDisplays(),
-                myPID: ProcessInfo.processInfo.processIdentifier
+                myPID: myPID
             )
             cachedWindows = snap.items
             cachedAXByID = snap.axByID
             windows = snap.items
         } else {
             windows = []
+        }
+
+        // 实时并入 Mokuku 自身标准窗口（设置、摄像头预览等），绝不包含 NSPanel 浮层
+        if !WindowWorkspaceExtension.disableSystemHooksForTesting {
+            let ownWindows = WindowAXController.mokukuStandardWindows(displays: WindowAXController.currentDisplays())
+            if !ownWindows.isEmpty {
+                windows = windows.filter {
+                    if case .window(let pid, _, _, _, _, _, _) = $0.kind { return pid != myPID }
+                    return true
+                }
+                windows.append(contentsOf: ownWindows)
+            }
         }
 
         let enabled = settings.enabledBrowsers
@@ -1075,7 +1132,10 @@ final class WorkspaceSwitcherController: ObservableObject {
         if (now - lastCommitAt) < 0.15, let committedKey = lastCommittedKey {
             activeWindowKey = committedKey
             frontBundleID = lastCommittedBundleID ?? front?.bundleIdentifier
-        } else if let front, front.processIdentifier != ProcessInfo.processInfo.processIdentifier {
+        } else if let front, front.processIdentifier == myPID {
+            frontBundleID = front.bundleIdentifier
+            activeWindowKey = WindowAXController.currentMokukuFocusedWindowKey() ?? lastTrackedWindowKey
+        } else if let front {
             frontBundleID = front.bundleIdentifier
             if lastTrackedWindowPID == front.processIdentifier, let key = lastTrackedWindowKey {
                 activeWindowKey = key
@@ -1099,25 +1159,31 @@ final class WorkspaceSwitcherController: ObservableObject {
             activeBrowserTabKeys: activeTabs,
             activeAppBundleID: frontBundleID
         )
-        sessionItems = ordered
-        if ordered.isEmpty {
+        fullOrderedItems = ordered
+        let capped = SwitcherMRUTracker.capBrowserTabs(ordered, maxTotal: 3)
+        sessionItems = capped
+        if capped.isEmpty {
             sessionSelectedIndex = 0
-        } else if reverse && ordered.count > 1 {
-            sessionSelectedIndex = ordered.count - 1
+        } else if reverse && capped.count > 1 {
+            sessionSelectedIndex = capped.count - 1
         } else {
-            sessionSelectedIndex = SwitcherMRUTracker.initialSelectionIndex(itemCount: ordered.count)
+            sessionSelectedIndex = SwitcherMRUTracker.initialSelectionIndex(itemCount: capped.count)
         }
     }
 
     private func rebuildList(preserveSelection: Bool) {
         prepareSessionFast(reverse: false)
-        allItems = sessionItems
+        allItems = fullOrderedItems
         applyFilter(resetSelection: !preserveSelection)
     }
 
     private func applyFilter(resetSelection: Bool) {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        filteredItems = SwitcherMRUTracker.filter(items: allItems, query: trimmed)
+        if trimmed.isEmpty {
+            filteredItems = SwitcherMRUTracker.capBrowserTabs(allItems, maxTotal: 3)
+        } else {
+            filteredItems = SwitcherMRUTracker.filter(items: allItems, query: trimmed)
+        }
         if filteredItems.isEmpty {
             selectedIndex = 0
         } else if resetSelection {

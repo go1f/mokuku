@@ -116,7 +116,7 @@ struct ExtensionRegistration: Identifiable {
     static var defaultHostVersion: String {
         let short = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String)?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        return short.isEmpty ? "2.5.6" : short
+        return short.isEmpty ? "2.6.0" : short
     }
 
     init(

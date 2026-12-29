@@ -362,7 +362,7 @@ public struct SwitcherMRUTracker: Sendable {
         activeBrowserTabKeys: [SupportedBrowser: String],
         activeAppBundleID: String? = nil
     ) -> [SwitcherItem] {
-        var combined: [(item: SwitcherItem, isCurrent: Bool, score: Double, originalOrder: Int)] = []
+        var combined: [(item: SwitcherItem, isCurrent: Bool, score: Double, isActiveTab: Bool, originalOrder: Int)] = []
         var orderCounter = 0
 
         let activeMergedBrowsers = Set(
@@ -392,7 +392,7 @@ public struct SwitcherMRUTracker: Sendable {
                 lastActiveAt: score,
                 isChromeTab: false
             )
-            combined.append((updated, isCurrent, score, orderCounter))
+            combined.append((updated, isCurrent, score, false, orderCounter))
             orderCounter += 1
         }
 
@@ -438,7 +438,7 @@ public struct SwitcherMRUTracker: Sendable {
                     lastActiveAt: score,
                     isChromeTab: true
                 )
-                combined.append((item, isCurrent, score, orderCounter))
+                combined.append((item, isCurrent, score, tab.isActive, orderCounter))
                 orderCounter += 1
             }
         }
@@ -446,9 +446,28 @@ public struct SwitcherMRUTracker: Sendable {
         combined.sort { a, b in
             if a.isCurrent != b.isCurrent { return a.isCurrent && !b.isCurrent }
             if a.score != b.score { return a.score > b.score }
+            if a.score == 0 && a.item.isChromeTab && b.item.isChromeTab && a.isActiveTab != b.isActiveTab {
+                return a.isActiveTab && !b.isActiveTab
+            }
             return a.originalOrder < b.originalOrder
         }
         return combined.map(\.item)
+    }
+
+    /// 限制浏览态中浏览器标签页的展示数量（默认最近 3 个），避免标签页过多淹没其它应用；打字搜索仍检索全量列表。
+    public static func capBrowserTabs(_ items: [SwitcherItem], maxTotal: Int = 3) -> [SwitcherItem] {
+        guard maxTotal >= 0 else { return items }
+        var keptTabs = 0
+        var result: [SwitcherItem] = []
+        result.reserveCapacity(items.count)
+        for item in items {
+            if item.isChromeTab {
+                guard keptTabs < maxTotal else { continue }
+                keptTabs += 1
+            }
+            result.append(item)
+        }
+        return result
     }
 
     public static func initialSelectionIndex(itemCount: Int) -> Int {

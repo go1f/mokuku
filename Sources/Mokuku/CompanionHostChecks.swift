@@ -34,6 +34,8 @@ enum CompanionHostChecks {
         let prevClipHooks = ClipboardExtension.disableSystemHooksForTesting
         let prevClipSensorHooks = ClipboardSensorService.disableSystemHooksForTesting
         let prevInputSensorHooks = InputSensorService.disableSystemHooksForTesting
+        let prevLaunchAtLoginHooks = LaunchAtLoginManager.disableSystemHooksForTesting
+        let prevExternalOutputHooks = ExternalOutputCollector.disableSystemHooksForTesting
         let prevClipDir = ClipboardExtension.testStorageDirectory
         let prevUsageURL = UsageTracker.testStorageURL
         let tempClipDir = FileManager.default.temporaryDirectory.appendingPathComponent("mokuku-clip-check-" + UUID().uuidString, isDirectory: true)
@@ -42,6 +44,8 @@ enum CompanionHostChecks {
         ClipboardExtension.disableSystemHooksForTesting = true
         ClipboardSensorService.disableSystemHooksForTesting = true
         InputSensorService.disableSystemHooksForTesting = true
+        LaunchAtLoginManager.disableSystemHooksForTesting = true
+        ExternalOutputCollector.disableSystemHooksForTesting = true
         ClipboardExtension.testStorageDirectory = tempClipDir
         UsageTracker.testStorageURL = tempUsageURL
         defer {
@@ -49,6 +53,8 @@ enum CompanionHostChecks {
             ClipboardExtension.disableSystemHooksForTesting = prevClipHooks
             ClipboardSensorService.disableSystemHooksForTesting = prevClipSensorHooks
             InputSensorService.disableSystemHooksForTesting = prevInputSensorHooks
+            LaunchAtLoginManager.disableSystemHooksForTesting = prevLaunchAtLoginHooks
+            ExternalOutputCollector.disableSystemHooksForTesting = prevExternalOutputHooks
             ClipboardExtension.testStorageDirectory = prevClipDir
             UsageTracker.testStorageURL = prevUsageURL
             try? FileManager.default.removeItem(at: tempClipDir)
@@ -67,6 +73,21 @@ enum CompanionHostChecks {
         try require(ClipboardSensorService.check(), "ClipboardSensorService.check failed")
         try require(InputSensorService.check(), "InputSensorService.check failed")
         try require(UsageTracker.check(), "UsageTracker.check failed")
+        try require(LaunchAtLoginManager.check(), "LaunchAtLoginManager.check failed")
+        try require(ExternalOutputCollector.check(), "ExternalOutputCollector.check failed")
+        do {
+            let panel = NSPanel(contentRect: NSRect(x: -4000, y: -4000, width: 320, height: 240),
+                                styleMask: [.titled, .closable], backing: .buffered, defer: false)
+            let stdWin = NSWindow(contentRect: NSRect(x: -4000, y: -4000, width: 360, height: 260),
+                                  styleMask: [.titled, .closable, .miniaturizable], backing: .buffered, defer: false)
+            stdWin.isReleasedWhenClosed = false
+            panel.isReleasedWhenClosed = false
+            stdWin.orderBack(nil)
+            panel.orderBack(nil)
+            defer { stdWin.close(); panel.close() }
+            try require(!WindowAXController.isStandardMokukuWindow(panel), "NSPanel must never enter Mokuku switcher window list")
+            try require(WindowAXController.isStandardMokukuWindow(stdWin), "Standard titled NSWindow should enter Mokuku switcher window list")
+        }
         // 核验多浏览器标签页激活脚本：Chromium window id 为 text，且 > 30-bit 不可裸写整数
         let chromeScript = BrowserTabBridge.activateTabScript(
             for: .chrome,

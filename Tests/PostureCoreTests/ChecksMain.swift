@@ -168,7 +168,8 @@ struct ChecksMain {
             ("secret redactor and password context", chronicleInput.secretRedaction),
             ("utterance buffer lifecycle and IME commit", chronicleInput.utteranceBufferLifecycle),
             ("input rhythm 30s aggregation", chronicleInput.inputRhythmAggregation),
-            ("hidden bubble cadence gate", chronicleInput.hiddenBubbleCadence)
+            ("hidden bubble cadence gate", chronicleInput.hiddenBubbleCadence),
+            ("daily digest markdown builder", chronicleInput.dailyDigestBuilder)
         ]
         for (name, check) in checks { try check(); print("PASS: \(name)") }
         print("\(checks.count) / \(checks.count) core checks passed")

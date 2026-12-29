@@ -562,7 +562,83 @@ final class WindowAXController {
         return (items, axByID)
     }
 
+    static func isStandardMokukuWindow(_ window: NSWindow) -> Bool {
+        !(window is NSPanel)
+            && window.styleMask.contains(.titled)
+            && window.level == .normal
+            && (window.isVisible || window.isMiniaturized)
+            && window.windowNumber > 0
+            && window.frame.width >= 200
+            && window.frame.height >= 160
+    }
+
+    static func mokukuStandardWindows(displays: [DisplayGeometry]) -> [SwitcherItem] {
+        guard let app = NSApp else { return [] }
+        let myPID = ProcessInfo.processInfo.processIdentifier
+        let bundleID = Bundle.main.bundleIdentifier ?? "com.kojyufu.mokuku"
+        let primaryHeight = NSScreen.screens.first?.frame.height ?? 0
+        var items: [SwitcherItem] = []
+        for window in app.windows where isStandardMokukuWindow(window) {
+            let wid = UInt32(window.windowNumber)
+            let rawTitle = window.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            let title = rawTitle.isEmpty ? "Mokuku" : rawTitle
+            let rect = primaryHeight > 0
+                ? ScreenRect.appKitToAX(
+                    x: window.frame.minX,
+                    y: window.frame.minY,
+                    width: window.frame.width,
+                    height: window.frame.height,
+                    primaryHeight: primaryHeight
+                )
+                : ScreenRect(x: window.frame.minX, y: window.frame.minY, width: window.frame.width, height: window.frame.height)
+            let displayName = WindowTilingMath.displayContaining(rect, in: displays)?.name ?? ""
+            let subtitle = window.isMiniaturized ? "Mokuku · 已最小化" : "Mokuku"
+            items.append(SwitcherItem(
+                id: "win:\(myPID):\(wid)",
+                title: title,
+                subtitle: subtitle,
+                appName: "Mokuku",
+                bundleID: bundleID,
+                displayName: displayName,
+                kind: .window(
+                    pid: myPID,
+                    windowNumber: wid,
+                    bundleID: bundleID,
+                    appName: "Mokuku",
+                    title: title,
+                    displayName: displayName,
+                    isMinimized: window.isMiniaturized
+                )
+            ))
+        }
+        return items
+    }
+
+    static func currentMokukuFocusedWindowKey() -> String? {
+        guard let app = NSApp, let window = app.keyWindow ?? app.mainWindow,
+              isStandardMokukuWindow(window) else {
+            return nil
+        }
+        return "win:\(ProcessInfo.processInfo.processIdentifier):\(UInt32(window.windowNumber))"
+    }
+
     func focusWindow(pid: Int32, windowNumber: UInt32, title: String, cachedElement: AXUIElement? = nil) {
+        let myPID = ProcessInfo.processInfo.processIdentifier
+        if pid == myPID {
+            guard let app = NSApp else { return }
+            let target = app.windows.first { win in
+                Self.isStandardMokukuWindow(win) && windowNumber != 0 && UInt32(win.windowNumber) == windowNumber
+            } ?? app.windows.first { win in
+                let t = win.title.trimmingCharacters(in: .whitespacesAndNewlines)
+                return Self.isStandardMokukuWindow(win) && !title.isEmpty && t == title
+            }
+            if let target {
+                if target.isMiniaturized { target.deminiaturize(nil) }
+                app.activate(ignoringOtherApps: true)
+                target.makeKeyAndOrderFront(nil)
+            }
+            return
+        }
         guard let app = NSRunningApplication(processIdentifier: pid), !app.isTerminated else { return }
         Self.activateAppKitOnly(app)
 

@@ -983,6 +983,16 @@ final class MokukuThread: NSObject, ObservableObject, NSMenuDelegate {
                     at: signal.timestamp
                 )
             }
+            // 瞬态弹窗、被本地规则忽略或系统诊断/微切换（如扫一眼「活动监视器」）：
+            // 仅刷新统计 UI，绝不覆盖 lastSignal/lastEnrichment，也绝不送给 SemanticWorker。
+            if signal.isTransientDialog || enrichment.shouldIgnoreAsMicroSwitch || appliedRule?.shouldIgnore == true {
+                guard let self, self.started, !self.demo, self.revision == generation else { return }
+                if appliedRule != nil || enrichment.interruptionKind != .none {
+                    self.refreshMemoryAndTelemetryUI()
+                }
+                return
+            }
+
             let updated = await engine.observeSignal(signal, localRule: appliedRule)
             let metrics = await engine.focusMetrics(at: signal.timestamp)
             guard let self, self.started, !self.demo, self.revision == generation else { return }
@@ -1361,6 +1371,11 @@ final class MokukuThread: NSObject, ObservableObject, NSMenuDelegate {
             withdrawPastBubble()
             return
         }
+        if ThreadMemoryStore.isSystemNoiseMemory(past.displayTitle)
+            || ContextEventSource.isSystemAlertNoise(past.displayTitle) {
+            withdrawPastBubble()
+            return
+        }
         let waited = pastWaitingSince > 0 ? max(0, now - pastWaitingSince) : 0
         if !demo && (companion?.isHiddenOrTucked == true) {
             if companion?.userHidden == true {
@@ -1681,12 +1696,12 @@ struct ThreadSettings: View {
                     .foregroundStyle(.secondary)
 
                 if thread.trafficMode != .off {
-                    TextField("服务地址", text: $thread.modelBaseURL, prompt: Text("http://127.0.0.1:3425/v1"))
-                    TextField("模型名称", text: $thread.modelName, prompt: Text("group/bg-worker"))
+                    TextField("服务地址", text: $thread.modelBaseURL, prompt: Text("https://api.openai.com/v1"))
+                    TextField("模型名称", text: $thread.modelName, prompt: Text("例如 gpt-4o-mini"))
 
                     HStack(spacing: 8) {
                         SecureField(
-                            thread.hasStoredAPIKey ? "API 密钥（已存入钥匙串）" : "API 密钥（本机可留空）",
+                            thread.hasStoredAPIKey ? "API 密钥（已存入钥匙串）" : "API 密钥（可选，远端服务必填）",
                             text: $thread.apiKeyDraft
                         )
                         Button("保存") { thread.saveAPIKey() }
@@ -1697,7 +1712,6 @@ struct ThreadSettings: View {
                     }
 
                     HStack(spacing: 10) {
-                        Button("使用本机 Magpie") { thread.applyLocalMagpiePreset() }
                         Button(thread.modelTesting ? "测试中…" : "测试连接") { thread.testModelConnection() }
                             .disabled(thread.modelTesting)
                         Button("预览发送内容") { thread.openPayloadPreview() }
@@ -1717,162 +1731,170 @@ struct ThreadSettings: View {
 
             PresenceResonanceSection(presence: thread.presence)
 
-            Section("今日注意力") {
-                LabeledContent {
-                    Text(thread.fourLensSummary.durationLine)
-                        .foregroundStyle(thread.fourLensSummary.hasData ? Color.primary : Color.secondary)
-                        .multilineTextAlignment(.trailing)
-                } label: {
-                    Label("时间大头", systemImage: "clock")
-                }
-                LabeledContent {
-                    Text(thread.fourLensSummary.interruptionLine)
-                        .foregroundStyle(thread.fourLensSummary.hasData ? Color.primary : Color.secondary)
-                        .multilineTextAlignment(.trailing)
-                } label: {
-                    Label("最频打断", systemImage: "bolt")
-                }
-                LabeledContent {
-                    Text(thread.fourLensSummary.recoveryCostLine)
-                        .foregroundStyle(thread.fourLensSummary.hasData ? Color.primary : Color.secondary)
-                        .multilineTextAlignment(.trailing)
-                } label: {
-                    Label("最难接回", systemImage: "arrow.uturn.backward")
-                }
-                LabeledContent {
-                    Text(thread.fourLensSummary.forgottenRiskLine)
-                        .foregroundStyle(thread.fourLensSummary.hasData ? Color.primary : Color.secondary)
-                        .multilineTextAlignment(.trailing)
-                } label: {
-                    Label("最易沉海", systemImage: "archivebox")
-                }
+            Section {
+                DisclosureGroup("高级：注意力统计、记忆与诊断", isExpanded: $ui.showMore) {
+                    VStack(alignment: .leading, spacing: 12) {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("今日注意力")
+                                .font(.subheadline.weight(.semibold))
+                            LabeledContent {
+                                Text(thread.fourLensSummary.durationLine)
+                                    .foregroundStyle(thread.fourLensSummary.hasData ? Color.primary : Color.secondary)
+                                    .multilineTextAlignment(.trailing)
+                            } label: {
+                                Label("时间大头", systemImage: "clock")
+                            }
+                            LabeledContent {
+                                Text(thread.fourLensSummary.interruptionLine)
+                                    .foregroundStyle(thread.fourLensSummary.hasData ? Color.primary : Color.secondary)
+                                    .multilineTextAlignment(.trailing)
+                            } label: {
+                                Label("最频打断", systemImage: "bolt")
+                            }
+                            LabeledContent {
+                                Text(thread.fourLensSummary.recoveryCostLine)
+                                    .foregroundStyle(thread.fourLensSummary.hasData ? Color.primary : Color.secondary)
+                                    .multilineTextAlignment(.trailing)
+                            } label: {
+                                Label("最难接回", systemImage: "arrow.uturn.backward")
+                            }
+                            LabeledContent {
+                                Text(thread.fourLensSummary.forgottenRiskLine)
+                                    .foregroundStyle(thread.fourLensSummary.hasData ? Color.primary : Color.secondary)
+                                    .multilineTextAlignment(.trailing)
+                            } label: {
+                                Label("最易沉海", systemImage: "archivebox")
+                            }
 
-                HStack(spacing: 10) {
-                    Spacer(minLength: 8)
-                    Button("清空今日") {
-                        thread.clearAttentionLedger()
-                    }
-                    .disabled(!thread.fourLensSummary.hasData)
-                }
-            }
-
-            Section("记忆与更多") {
-                DisclosureGroup(
-                    "主线记忆与规则（\(thread.memorySnapshot.mainlines.count) 条 · \(thread.memorySnapshot.appRules.count) 规则）",
-                    isExpanded: $ui.showMemory
-                ) {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text("本地命中 \(thread.memorySnapshot.localRuleHits) 次（约省 \(thread.memorySnapshot.estimatedTokensSaved) tokens）")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-
-                        ForEach(thread.memorySnapshot.mainlines.prefix(5)) { item in
-                            HStack(alignment: .top, spacing: 8) {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    HStack(spacing: 6) {
-                                        Text(item.shortTitle)
-                                            .font(.callout.weight(.medium))
-                                        if !item.apps.isEmpty {
-                                            Text(item.apps.prefix(3).joined(separator: " · "))
-                                                .font(.caption)
-                                                .foregroundStyle(.secondary)
-                                        }
-                                    }
-                                    if !item.summary.isEmpty {
-                                        Text(item.summary)
-                                            .font(.caption)
-                                            .foregroundStyle(.secondary)
-                                    }
-                                }
+                            HStack(spacing: 10) {
                                 Spacer(minLength: 8)
-                                Button("遗忘") {
-                                    thread.deleteMainlineMemory(id: item.id)
+                                Button("清空今日") {
+                                    thread.clearAttentionLedger()
                                 }
-                                .buttonStyle(.borderless)
-                                .font(.caption)
+                                .disabled(!thread.fourLensSummary.hasData)
                             }
-                        }
-
-                        ForEach(thread.memorySnapshot.appRules.prefix(6)) { rule in
-                            HStack(alignment: .center, spacing: 8) {
-                                Toggle(isOn: Binding(
-                                    get: { rule.enabled },
-                                    set: { thread.toggleAppRuleEnabled($0, id: rule.id) }
-                                )) {
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text("\(rule.appName)（学习 \(rule.learnedCount) 次）")
-                                            .font(.callout)
-                                        if !rule.rationale.isEmpty {
-                                            Text(rule.rationale)
-                                                .font(.caption)
-                                                .foregroundStyle(.secondary)
-                                        }
-                                    }
-                                }
-                                Spacer(minLength: 8)
-                                Button("删除") {
-                                    thread.deleteAppRule(id: rule.id)
-                                }
-                                .buttonStyle(.borderless)
-                                .font(.caption)
-                            }
-                        }
-
-                        Button("清空记忆与规则") {
-                            thread.clearAllMemoryAndRules()
-                        }
-                        .disabled(thread.memorySnapshot.mainlines.isEmpty && thread.memorySnapshot.appRules.isEmpty)
-                    }
-                    .padding(.top, 4)
-                }
-
-                DisclosureGroup("体验计划与演示", isExpanded: $ui.showMore) {
-                    VStack(alignment: .leading, spacing: 10) {
-                        Picker("用户体验计划", selection: $thread.telemetryLevel) {
-                            ForEach(ExperienceTelemetryLevel.allCases) { level in
-                                Text(level.label).tag(level)
-                            }
-                        }
-                        Text(thread.telemetrySummary)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-
-                        HStack(spacing: 10) {
-                            Button("预览脱敏数据") { thread.openTelemetryPreview() }
-                            Button("导出…") { thread.exportTelemetryPackage() }
-                            Button("清空") { thread.clearTelemetryRecords() }
-                        }
-
-                        if !thread.telemetryExportStatus.isEmpty {
-                            Text(thread.telemetryExportStatus)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
                         }
 
                         Divider()
 
-                        Button(thread.demo ? "结束演示" : "播放星轨演示") { thread.toggleDemo() }
-
-                        if !thread.demo && (thread.snapshot.current != nil || thread.snapshot.primaryReturn != nil) {
-                            HStack(spacing: 8) {
-                                Text("纠正当前判断")
+                        DisclosureGroup(
+                            "主线记忆与规则（\(thread.memorySnapshot.mainlines.count) 条 · \(thread.memorySnapshot.appRules.count) 规则）",
+                            isExpanded: $ui.showMemory
+                        ) {
+                            VStack(alignment: .leading, spacing: 8) {
+                                Text("本地命中 \(thread.memorySnapshot.localRuleHits) 次（约省 \(thread.memorySnapshot.estimatedTokensSaved) tokens）")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
-                                Button("同一件事") { thread.correctContext(.sameAsPast) }
-                                    .disabled(thread.snapshot.current == nil || thread.snapshot.primaryReturn == nil)
-                                Button("上件已完成") { thread.correctContext(.pastCompleted) }
-                                    .disabled(thread.snapshot.primaryReturn == nil)
-                                Button("临时看一眼") { thread.correctContext(.currentIsDistraction) }
-                                    .disabled(thread.snapshot.current == nil)
+
+                                ForEach(thread.memorySnapshot.mainlines.prefix(5)) { item in
+                                    HStack(alignment: .top, spacing: 8) {
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            HStack(spacing: 6) {
+                                                Text(item.shortTitle)
+                                                    .font(.callout.weight(.medium))
+                                                if !item.apps.isEmpty {
+                                                    Text(item.apps.prefix(3).joined(separator: " · "))
+                                                        .font(.caption)
+                                                        .foregroundStyle(.secondary)
+                                                }
+                                            }
+                                            if !item.summary.isEmpty {
+                                                Text(item.summary)
+                                                    .font(.caption)
+                                                    .foregroundStyle(.secondary)
+                                            }
+                                        }
+                                        Spacer(minLength: 8)
+                                        Button("遗忘") {
+                                            thread.deleteMainlineMemory(id: item.id)
+                                        }
+                                        .buttonStyle(.borderless)
+                                        .font(.caption)
+                                    }
+                                }
+
+                                ForEach(thread.memorySnapshot.appRules.prefix(6)) { rule in
+                                    HStack(alignment: .center, spacing: 8) {
+                                        Toggle(isOn: Binding(
+                                            get: { rule.enabled },
+                                            set: { thread.toggleAppRuleEnabled($0, id: rule.id) }
+                                        )) {
+                                            VStack(alignment: .leading, spacing: 2) {
+                                                Text("\(rule.appName)（学习 \(rule.learnedCount) 次）")
+                                                    .font(.callout)
+                                                if !rule.rationale.isEmpty {
+                                                    Text(rule.rationale)
+                                                        .font(.caption)
+                                                        .foregroundStyle(.secondary)
+                                                }
+                                            }
+                                        }
+                                        Spacer(minLength: 8)
+                                        Button("删除") {
+                                            thread.deleteAppRule(id: rule.id)
+                                        }
+                                        .buttonStyle(.borderless)
+                                        .font(.caption)
+                                    }
+                                }
+
+                                Button("清空记忆与规则") {
+                                    thread.clearAllMemoryAndRules()
+                                }
+                                .disabled(thread.memorySnapshot.mainlines.isEmpty && thread.memorySnapshot.appRules.isEmpty)
                             }
-                            .controlSize(.small)
+                            .padding(.top, 4)
                         }
+
+                        Divider()
+
+                        VStack(alignment: .leading, spacing: 8) {
+                            Picker("用户体验计划", selection: $thread.telemetryLevel) {
+                                ForEach(ExperienceTelemetryLevel.allCases) { level in
+                                    Text(level.label).tag(level)
+                                }
+                            }
+                            Text(thread.telemetrySummary)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+
+                            HStack(spacing: 10) {
+                                Button("预览脱敏数据") { thread.openTelemetryPreview() }
+                                Button("导出…") { thread.exportTelemetryPackage() }
+                                Button("清空") { thread.clearTelemetryRecords() }
+                            }
+
+                            if !thread.telemetryExportStatus.isEmpty {
+                                Text(thread.telemetryExportStatus)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+
+                            Button(thread.demo ? "结束演示" : "播放星轨演示") { thread.toggleDemo() }
+
+                            if !thread.demo && (thread.snapshot.current != nil || thread.snapshot.primaryReturn != nil) {
+                                HStack(spacing: 8) {
+                                    Text("纠正当前判断")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                    Button("同一件事") { thread.correctContext(.sameAsPast) }
+                                        .disabled(thread.snapshot.current == nil || thread.snapshot.primaryReturn == nil)
+                                    Button("上件已完成") { thread.correctContext(.pastCompleted) }
+                                        .disabled(thread.snapshot.primaryReturn == nil)
+                                    Button("临时看一眼") { thread.correctContext(.currentIsDistraction) }
+                                        .disabled(thread.snapshot.current == nil)
+                                }
+                                .controlSize(.small)
+                            }
+                        }
+
+                        Divider()
+
+                        HUDDiagnosticSection(session: thread.diagnostics, titles: thread.titles)
                     }
-                    .padding(.top, 4)
+                    .padding(.top, 6)
                 }
             }
-
-            HUDDiagnosticSection(session: thread.diagnostics, titles: thread.titles)
         }
         .sheet(isPresented: $thread.showPayloadPreview) {
             VStack(alignment: .leading, spacing: 12) {

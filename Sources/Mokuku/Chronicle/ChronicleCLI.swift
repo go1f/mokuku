@@ -51,6 +51,21 @@ enum ChronicleCLI {
             case "export":
                 output = await store.export(days: days, format: format)
 
+            case "digest":
+                let targetDay = date ?? ChronicleStore.dayKey(for: Date())
+                let markdown = await store.renderDailyDigest(day: targetDay)
+                if rawArgs.contains("--json") {
+                    struct DigestReport: Encodable {
+                        let day: String
+                        let bytes: Int
+                        let markdown: String
+                    }
+                    let report = DigestReport(day: targetDay, bytes: markdown.utf8.count, markdown: markdown)
+                    output = (try? encoder.encode(report)).flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
+                } else {
+                    output = markdown
+                }
+
             case "usage":
                 let cumulative = UsageTracker.loadCounts()
                 let recentEvents = await store.timeline(domain: "ui_usage", limit: max(100, min(2000, limit)))
@@ -117,9 +132,10 @@ enum ChronicleCLI {
 
         Commands:
           stats [--days N] [--db PATH] [--json]
-          timeline [--date YYYY-MM-DD] [--domain body|attention|input|lifecycle|ui_usage|custom] [--limit N] [--db PATH] [--json]
+          timeline [--date YYYY-MM-DD] [--domain body|attention|input|output|lifecycle|ui_usage|custom] [--limit N] [--db PATH] [--json]
           query <text> [--days N] [--limit N] [--db PATH] [--json]
           keyframes [--date YYYY-MM-DD] [--limit N] [--db PATH] [--json]
+          digest [--date YYYY-MM-DD] [--db PATH] [--json]
           export [--days N] [--format jsonl|markdown] [--db PATH]
           usage [--days N] [--db PATH] [--json]
           help

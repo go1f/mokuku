@@ -45,8 +45,8 @@ struct SemanticServiceConfig: Equatable, Sendable {
     var trafficMode: ModelTrafficMode
 
     init(
-        baseURL: String = "http://127.0.0.1:3425/v1",
-        model: String = "group/bg-worker",
+        baseURL: String = "",
+        model: String = "",
         trafficMode: ModelTrafficMode = .off
     ) {
         self.baseURL = baseURL
@@ -69,9 +69,9 @@ struct SemanticServiceConfig: Equatable, Sendable {
 
         var errorDescription: String? {
             switch self {
-            case .invalidURL: return "服务地址格式不正确，请填写完整 URL（如 http://127.0.0.1:3425/v1 或 https://...）"
+            case .invalidURL: return "服务地址格式不正确，请填写完整 URL（如 https://api.openai.com/v1 或本机 http://127.0.0.1:port/v1）"
             case .insecureRemoteURL: return "远端模型服务必须使用 HTTPS（仅本机回环地址允许 HTTP）"
-            case .missingModel: return "请先填写模型名称（例如 group/bg-worker）"
+            case .missingModel: return "请先填写模型名称（例如 gpt-4o-mini）"
             case .missingRemoteAPIKey: return "远端服务需要先填写并保存 API 密钥"
             }
         }
@@ -750,6 +750,7 @@ actor SemanticWorker {
         }
         guard !snapshot.isDemo, let current = snapshot.current else { return }
         if signal?.isSensitive == true || signal?.isTransientDialog == true { return }
+        if enrichment?.shouldIgnoreAsMicroSwitch == true { return }
 
         // 零证据防幻觉门禁：窗口标题、分区、文档、域名、线索全为空且标题仅剩应用名壳子时，绝不调用 LLM 防止套用旧记忆臆造主题。
         if let sig = signal {
@@ -1004,6 +1005,12 @@ actor SemanticWorker {
     // MARK: - 离线确定性自检
 
     static func check() async -> Bool {
+        // 0. 新安装默认不预填服务地址或模型名称
+        let freshCfg = SemanticServiceConfig()
+        guard freshCfg.baseURL.isEmpty, freshCfg.model.isEmpty, freshCfg.trafficMode == .off else {
+            return false
+        }
+
         // 1. URL 安全校验：允许本机回环 HTTP、允许远端 HTTPS、拦截远端明文 HTTP
         let localCfg = SemanticServiceConfig(baseURL: "http://127.0.0.1:3425/v1", model: "group/bg-worker", trafficMode: .smart)
         guard (try? localCfg.validatedEndpointURL().absoluteString) == "http://127.0.0.1:3425/v1/chat/completions" else {

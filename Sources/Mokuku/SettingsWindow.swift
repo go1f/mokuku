@@ -8,7 +8,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     func show<Content: View>(_ content: @autoclosure () -> Content, activate: Bool = true) {
         if window == nil {
             let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 750, height: 550),
-                                  styleMask: [.titled, .closable, .resizable, .fullSizeContentView], backing: .buffered, defer: false)
+                                  styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView], backing: .buffered, defer: false)
             window.title = "Mokuku 设置"
             window.titleVisibility = .hidden
             window.titlebarAppearsTransparent = true
@@ -58,12 +58,14 @@ struct MokukuSettingsView: View {
     @ObservedObject var host: CompanionHost
     @ObservedObject private var extensions: ExtensionManager
     @ObservedObject private var updater: AppUpdater
+    @ObservedObject private var launchAtLogin: LaunchAtLoginManager
     @Environment(\.colorScheme) private var colorScheme
 
     init(host: CompanionHost) {
         self.host = host
         self.extensions = host.extensions
         self.updater = host.updater
+        self.launchAtLogin = host.launchAtLogin
     }
 
     var body: some View {
@@ -216,6 +218,23 @@ struct MokukuSettingsView: View {
             }
 
             Section("应用") {
+                Toggle("开机自动启动", isOn: Binding(
+                    get: { launchAtLogin.isEnabled },
+                    set: { host.setLaunchAtLogin($0) }
+                ))
+                if launchAtLogin.requiresApproval || !launchAtLogin.statusMessage.isEmpty {
+                    HStack(spacing: 8) {
+                        Text(launchAtLogin.statusMessage)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button("登录项设置") {
+                            LaunchAtLoginManager.openLoginItemsSettings()
+                        }
+                        .controlSize(.small)
+                    }
+                }
+
                 Button {
                     host.settingsPage = .extensions
                 } label: {

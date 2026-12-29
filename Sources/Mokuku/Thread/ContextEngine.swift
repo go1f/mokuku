@@ -308,6 +308,11 @@ actor ContextEngine {
             chosenLabel = item.subject.isEmpty ? (candidates.first ?? trimmedApp) : item.subject
         }
 
+        // 防线：即便绕过了上层过滤，系统资源告警/诊断工具标题也绝不进入主线栈
+        if ContextEventSource.isSystemAlertNoise(chosenLabel) || ThreadMemoryStore.isSystemNoiseMemory(chosenLabel) {
+            return snapshot(justInterrupted: false)
+        }
+
         let location: TaskLocation?
         if !trimmedApp.isEmpty && !chosenLabel.isEmpty {
             location = TaskLocation(app: trimmedApp, label: chosenLabel, edited: signal.isEdited)
@@ -898,6 +903,10 @@ actor ContextEngine {
             .split(whereSeparator: \.isNewline)
             .joined(separator: " ")
         guard (2...12).contains(trimmed.count) else { return nil }
+        guard !ContextEventSource.isSystemAlertNoise(trimmed),
+              !ThreadMemoryStore.isSystemNoiseMemory(trimmed) else {
+            return nil
+        }
         return trimmed
     }
 
@@ -1534,6 +1543,28 @@ actor ContextEngine {
               await v23Engine.drainEvictedInterruptedTasks().isEmpty else {
             return false
         }
+
+        // 11. V2.6 「活动监视器 / 内存占用高」四层硬防御回归
+        let v26Engine = ContextEngine(selfPID: ownPID, selfBundleID: ownBundle)
+        let workSnap = await v26Engine.observeSignal(ContextSignal(
+            timestamp: 0, pid: 9201, bundleID: "com.apple.dt.Xcode", appName: "Xcode",
+            windowTitle: "MokukuApp.swift", trigger: .activation
+        ))
+        let workRev = workSnap.structuralRevision
+        guard let workID = workSnap.current?.id else { return false }
+        let amSnap = await v26Engine.observeSignal(ContextSignal(
+            timestamp: 4, pid: 9202, bundleID: "com.apple.ActivityMonitor", appName: "活动监视器",
+            windowTitle: "活动监视器 — 内存", clues: ["内存压力"], trigger: .activation
+        ))
+        guard amSnap.current?.id == workID, amSnap.primaryReturn == nil else { return false }
+        let pollutedTitle = await v26Engine.applySemanticJudgment(SemanticJudgment(
+            targetTaskID: workID,
+            baseRevision: workRev,
+            relation: .newTask,
+            shortTitle: "内存占用高",
+            reason: "测试阻断"
+        ))
+        guard pollutedTitle.current?.displayTitle != "内存占用高" else { return false }
 
         return true
     }

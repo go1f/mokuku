@@ -542,6 +542,210 @@ actor ChronicleStore {
         try? FileManager.default.removeItem(at: blobsDirectoryURL)
     }
 
+    // MARK: - V2.6 L5 去重与每日 ~2KB 切片蒸馏
+
+    func existingOutputKeys(since: Double) -> Set<String> {
+        guard let db else { return [] }
+        var keys: Set<String> = []
+        var stmt: OpaquePointer?
+        if sqlite3_prepare_v2(db, "SELECT meta_json FROM events WHERE domain = 'output' AND ts >= ?;", -1, &stmt, nil) == SQLITE_OK, let stmt {
+            sqlite3_bind_double(stmt, 1, since)
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                let raw = Self.columnText(stmt, 0)
+                if let data = raw.data(using: .utf8),
+                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                   let key = obj["key"] as? String, !key.isEmpty {
+                    keys.insert(key)
+                }
+            }
+            sqlite3_finalize(stmt)
+        }
+        return keys
+    }
+
+    func buildDailyDigestInput(day: String) -> ChronicleDigestInput {
+        guard let db else { return ChronicleDigestInput(day: day) }
+
+        var totalEvents = 0
+        var postureSamples = 0
+        var seatedSum = 0.0
+        var strainSec = 0.0
+        var rolls: [Double] = []
+        var shoulders: [Double] = []
+        var keystrokes = 0
+        var backspaces = 0
+        var clicks = 0
+        var scrolls = 0
+        var secureBlocked = 0
+        var utteranceCount = 0
+        var clipboardCount = 0
+        var highlights: [String] = []
+        var seenHighlights: Set<String> = []
+        var appStats: [String: (seconds: Double, count: Int)] = [:]
+        var commits: [ChronicleDigestInput.GitCommitItem] = []
+        var sessions: [ChronicleDigestInput.AISessionItem] = []
+
+        var stmt: OpaquePointer?
+        if sqlite3_prepare_v2(
+            db,
+            "SELECT domain, kind, app_name, title, body_text, duration_s, meta_json FROM events WHERE day = ? ORDER BY ts DESC;",
+            -1,
+            &stmt,
+            nil
+        ) == SQLITE_OK, let stmt {
+            Self.bindText(stmt, 1, day)
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                totalEvents += 1
+                let domain = Self.columnText(stmt, 0)
+                let kind = Self.columnText(stmt, 1)
+                let appName = Self.columnText(stmt, 2)
+                let title = Self.columnText(stmt, 3)
+                let bodyText = Self.columnText(stmt, 4)
+                let duration = sqlite3_column_double(stmt, 5)
+                let metaRaw = Self.columnText(stmt, 6)
+                let meta = metaRaw.data(using: .utf8)
+                    .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+
+                switch domain {
+                case "body":
+                    if kind == "body_state" {
+                        postureSamples += 1
+                        if let v = meta?["seatedRatio"] as? Double { seatedSum += v }
+                        if let v = meta?["strainSeconds"] as? Double { strainSec += v }
+                        if let v = meta?["rollMedianDeg"] as? Double { rolls.append(v) }
+                        if let v = meta?["shoulderMedianDeg"] as? Double { shoulders.append(v) }
+                    }
+                case "attention":
+                    let cleanApp = appName.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !cleanApp.isEmpty {
+                        var cur = appStats[cleanApp] ?? (0, 0)
+                        cur.seconds += max(0, duration)
+                        cur.count += 1
+                        appStats[cleanApp] = cur
+                    }
+                case "input":
+                    if kind == "rhythm" {
+                        keystrokes += (meta?["keystrokes"] as? Int) ?? 0
+                        backspaces += (meta?["backspaces"] as? Int) ?? 0
+                        clicks += (meta?["mouseClicks"] as? Int) ?? 0
+                        scrolls += (meta?["scrollEvents"] as? Int) ?? 0
+                        secureBlocked += (meta?["secureBlockedEvents"] as? Int) ?? 0
+                    } else if kind == "utterance" {
+                        utteranceCount += 1
+                        let candidate = (bodyText.isEmpty ? title : bodyText)
+                            .replacingOccurrences(of: "\n", with: " ")
+                            .trimmingCharacters(in: .whitespacesAndNewlines)
+                        if highlights.count < 6 && candidate.count >= 4 {
+                            let short = String(candidate.prefix(48))
+                            if seenHighlights.insert(short.lowercased()).inserted {
+                                highlights.append(short)
+                            }
+                        }
+                    } else if kind.hasPrefix("clipboard") {
+                        clipboardCount += 1
+                        if kind == "clipboard_text" && highlights.count < 6 {
+                            let candidate = (bodyText.isEmpty ? title : bodyText)
+                                .replacingOccurrences(of: "\n", with: " ")
+                                .trimmingCharacters(in: .whitespacesAndNewlines)
+                            if candidate.count >= 4 && !candidate.hasPrefix("http") {
+                                let short = String(candidate.prefix(48))
+                                if seenHighlights.insert(short.lowercased()).inserted {
+                                    highlights.append(short)
+                                }
+                            }
+                        }
+                    }
+                case "output":
+                    if kind == "git_commit" {
+                        let repo = (meta?["repo"] as? String) ?? (bodyText.isEmpty ? appName : bodyText)
+                        let hash = (meta?["hash"] as? String) ?? ""
+                        commits.append(.init(repo: repo, subject: title, shortHash: hash))
+                    } else if kind == "ai_session" {
+                        let src = (meta?["source"] as? String) ?? appName
+                        sessions.append(.init(source: src, title: title))
+                    }
+                default:
+                    break
+                }
+            }
+            sqlite3_finalize(stmt)
+        }
+
+        var totalKeyframes = 0
+        var kfStmt: OpaquePointer?
+        if sqlite3_prepare_v2(db, "SELECT COUNT(*) FROM keyframes WHERE day = ?;", -1, &kfStmt, nil) == SQLITE_OK, let kfStmt {
+            Self.bindText(kfStmt, 1, day)
+            if sqlite3_step(kfStmt) == SQLITE_ROW {
+                totalKeyframes = Int(sqlite3_column_int(kfStmt, 0))
+            }
+            sqlite3_finalize(kfStmt)
+        }
+
+        let topApps = appStats
+            .map { ChronicleDigestInput.AppDuration(appName: $0.key, minutes: $0.value.seconds / 60.0, eventCount: $0.value.count) }
+            .sorted { a, b in
+                if abs(a.minutes - b.minutes) > 0.1 { return a.minutes > b.minutes }
+                return a.eventCount > b.eventCount
+            }
+
+        func median(_ values: [Double]) -> Double? {
+            guard !values.isEmpty else { return nil }
+            let sorted = values.sorted()
+            let mid = sorted.count / 2
+            return sorted.count.isMultiple(of: 2) ? (sorted[mid - 1] + sorted[mid]) * 0.5 : sorted[mid]
+        }
+
+        return ChronicleDigestInput(
+            day: day,
+            totalEvents: totalEvents,
+            totalKeyframes: totalKeyframes,
+            postureSamples: postureSamples,
+            seatedRatio: postureSamples > 0 ? seatedSum / Double(postureSamples) : nil,
+            strainMinutes: strainSec / 60.0,
+            medianHeadRollDeg: median(rolls),
+            medianShoulderTiltDeg: median(shoulders),
+            keystrokes: keystrokes,
+            backspaces: backspaces,
+            mouseClicks: clicks,
+            scrollEvents: scrolls,
+            secureBlockedEvents: secureBlocked,
+            utteranceCount: utteranceCount,
+            clipboardCount: clipboardCount,
+            highlights: highlights,
+            topApps: Array(topApps.prefix(12)),
+            gitCommits: Array(commits.prefix(20)),
+            aiSessions: Array(sessions.prefix(12))
+        )
+    }
+
+    func renderDailyDigest(day: String) -> String {
+        ChronicleDigestBuilder.buildMarkdown(buildDailyDigestInput(day: day), maxBytes: 2400)
+    }
+
+    @discardableResult
+    func writeDailyDigest(day: String, to directory: URL? = nil) -> URL? {
+        guard !readOnly else { return nil }
+        let dir = directory ?? databaseURL.deletingLastPathComponent()
+            .appendingPathComponent("chronicle-digests", isDirectory: true)
+        do {
+            try FileManager.default.createDirectory(
+                at: dir,
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700]
+            )
+            let md = renderDailyDigest(day: day)
+            let data = Data(md.utf8)
+            let fileURL = dir.appendingPathComponent("\(day).md", isDirectory: false)
+            try Self.writeFileAtomically(data, to: fileURL)
+            // 同步更新固定路径 latest.md，方便本地 AI Agent 直接消费最新一日切片
+            let latestURL = dir.appendingPathComponent("latest.md", isDirectory: false)
+            try Self.writeFileAtomically(data, to: latestURL)
+            return fileURL
+        } catch {
+            return nil
+        }
+    }
+
     // MARK: - SQLite 底层助手
 
     private static func openWritable(url: URL) -> OpaquePointer? {
@@ -818,6 +1022,34 @@ actor ChronicleStore {
         guard jsonl.components(separatedBy: "\n").count == 4,
               md.contains("# Mokuku Chronicle Export"),
               md.contains("ChronicleStore") else {
+            return false
+        }
+
+        // 5.5 V2.6 L5 去重键 + 每日 ~2KB Markdown 切片（含 day.md 与 latest.md，0o600）
+        let today = ChronicleStore.dayKey(for: now)
+        let outID = await store.recordEvent(ChronicleIncomingEvent(
+            timestamp: now,
+            domain: "output",
+            kind: "git_commit",
+            appBundle: "com.apple.git",
+            appName: "mokuku",
+            title: "feat: ship v2.6 daily digest",
+            bodyText: "mokuku",
+            metadataJSON: "{\"key\":\"git:abc123\",\"hash\":\"abc1234567\",\"repo\":\"mokuku\"}"
+        ))
+        guard outID != nil else { return false }
+        let seenOut = await store.existingOutputKeys(since: now.timeIntervalSince1970 - 3600)
+        guard seenOut.contains("git:abc123") else { return false }
+        let digestDir = tempDir.appendingPathComponent("digests", isDirectory: true)
+        guard let digestURL = await store.writeDailyDigest(day: today, to: digestDir),
+              let digestText = try? String(contentsOf: digestURL, encoding: .utf8),
+              let latestText = try? String(contentsOf: digestDir.appendingPathComponent("latest.md"), encoding: .utf8),
+              digestText == latestText,
+              digestText.contains("feat: ship v2.6 daily digest"),
+              digestText.utf8.count <= 2400,
+              let dAttrs = try? fm.attributesOfItem(atPath: digestURL.path),
+              let dMode = dAttrs[.posixPermissions] as? NSNumber,
+              (dMode.intValue & 0o777) == 0o600 else {
             return false
         }
 

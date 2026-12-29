@@ -108,6 +108,7 @@ final class CompanionHost: NSObject, ObservableObject {
     let appearance: CompanionAppearance
     let extensions: ExtensionManager
     let updater: AppUpdater
+    let launchAtLogin: LaunchAtLoginManager
     private let presentsOnScreen: Bool
     private var statusItem: NSStatusItem?
     let statusMenu: NSMenu = {
@@ -125,6 +126,7 @@ final class CompanionHost: NSObject, ObservableObject {
         bubbles = BubbleHub(renderer: output)
         services = HostServices(defaults: defaults, observeSystem: presentsOnScreen)
         updater = AppUpdater(enabled: presentsOnScreen)
+        launchAtLogin = LaunchAtLoginManager(defaults: defaults, allowSystemInteraction: presentsOnScreen)
         appearance = CompanionAppearance(output: output, defaults: defaults, presentsOnScreen: presentsOnScreen)
         extensions = ExtensionManager(
             registrations: registrations,
@@ -185,7 +187,15 @@ final class CompanionHost: NSObject, ObservableObject {
         appearance.apply(artwork)
     }
 
-    @objc func showSettings() { settings.show(MokukuSettingsView(host: self), activate: presentsOnScreen) }
+    func setLaunchAtLogin(_ enabled: Bool) {
+        launchAtLogin.setEnabled(enabled)
+        services.usage.track(enabled ? "settings.launch_at_login.on" : "settings.launch_at_login.off", surface: "settings")
+    }
+
+    @objc func showSettings() {
+        launchAtLogin.refresh()
+        settings.show(MokukuSettingsView(host: self), activate: presentsOnScreen)
+    }
     @objc private func showSettingsFromCatContextMenu() {
         services.usage.track("cat.right_click.settings", surface: "companion")
         showSettings()

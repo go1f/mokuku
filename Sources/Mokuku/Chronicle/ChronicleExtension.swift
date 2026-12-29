@@ -79,11 +79,14 @@ final class ChronicleController: ObservableObject {
     private var lastKeyframeAt: Double = 0
     private var lastEventKeyframeAt: Double = -100
     private var lastBodyFlushAt: Double = 0
+    private var lastExternalOutputScanAt: Double = -600
+    private var lastDigestWriteAt: Double = -3600
     private var lastPrunedDay: String = ""
     private var lastActiveApp: String = ""
     private var lastActiveTitle: String = ""
     private var lastClipboardHash: String = ""
     private var lastWasStrained: Bool = false
+    private let externalOutputCollector = ExternalOutputCollector()
 
     // 30 秒生理特征聚合桶（绝不按 6Hz 写库）
     private var bodySamples = 0
@@ -171,6 +174,16 @@ final class ChronicleController: ObservableObject {
         }
     }
 
+    @Published var recordExternalOutputs: Bool {
+        didSet {
+            guard oldValue != recordExternalOutputs else { return }
+            defaults.set(recordExternalOutputs, forKey: "chronicle.recordExternalOutputs")
+            if recordExternalOutputs && started {
+                scanExternalOutputsIfNeeded(force: true)
+            }
+        }
+    }
+
     @Published private(set) var hasInputMonitoringAccess: Bool = false
     @Published private(set) var stats: ChronicleStats = .empty
     @Published private(set) var actionNotice: String = ""
@@ -208,6 +221,7 @@ final class ChronicleController: ObservableObject {
         self.recordInputTelemetry = defaults.object(forKey: "chronicle.recordInputTelemetry") as? Bool ?? true
         self.recordClipboard = defaults.object(forKey: "chronicle.recordClipboard") as? Bool ?? true
         self.recordClipboardImageOCR = defaults.object(forKey: "chronicle.recordClipboardImageOCR") as? Bool ?? true
+        self.recordExternalOutputs = defaults.object(forKey: "chronicle.recordExternalOutputs") as? Bool ?? true
         self.hasInputMonitoringAccess = InputSensorService.hasListenEventAccess
         rebuildMenu()
     }
@@ -253,6 +267,15 @@ final class ChronicleController: ObservableObject {
         syncInputLease()
         refreshInputMonitoringPermission()
         refreshStats()
+
+        if recordExternalOutputs {
+            Task { [weak self, store, externalOutputCollector] in
+                let keys = await store.existingOutputKeys(since: Date().timeIntervalSince1970 - 86_400 * 2)
+                externalOutputCollector.seedSeenKeys(keys)
+                guard let self, self.started, self.recordExternalOutputs else { return }
+                self.scanExternalOutputsIfNeeded(force: true)
+            }
+        }
 
         tickTask = Task { [weak self] in
             while !Task.isCancelled {
@@ -668,13 +691,52 @@ final class ChronicleController: ObservableObject {
         }
         let today = ChronicleStore.dayKey(for: Date())
         if today != lastPrunedDay {
+            let previousDay = lastPrunedDay
             lastPrunedDay = today
             let days = keyframeRetentionDays
             Task { [store] in
                 _ = await store.pruneOldKeyframes(retentionDays: days)
+                if !previousDay.isEmpty {
+                    _ = await store.writeDailyDigest(day: previousDay)
+                }
+            }
+        }
+        scanExternalOutputsIfNeeded(force: false)
+        if (now - lastDigestWriteAt) >= 3600 {
+            lastDigestWriteAt = now
+            Task { [store] in
+                _ = await store.writeDailyDigest(day: today)
             }
         }
         refreshStats()
+    }
+
+    func generateTodayDigestNow() {
+        usageTracker?.track("chronicle.generate_digest", surface: "settings")
+        let today = ChronicleStore.dayKey(for: Date())
+        lastDigestWriteAt = ProcessInfo.processInfo.systemUptime
+        Task { [weak self, store] in
+            let url = await store.writeDailyDigest(day: today)
+            guard let self else { return }
+            self.actionNotice = url != nil ? "已更新今日切片（\(today).md）" : "生成切片失败"
+        }
+    }
+
+    private func scanExternalOutputsIfNeeded(force: Bool) {
+        guard recordExternalOutputs, !ExternalOutputCollector.disableSystemHooksForTesting else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        guard force || (now - lastExternalOutputScanAt) >= 600 else { return }
+        lastExternalOutputScanAt = now
+        externalOutputCollector.collectRecent { [weak self] events in
+            guard !events.isEmpty else { return }
+            Task { @MainActor [weak self] in
+                guard let self, self.started, self.recordExternalOutputs else { return }
+                for event in events {
+                    self.enqueue(event)
+                }
+                self.refreshStats()
+            }
+        }
     }
 
     private func flushBodyAggregate(force: Bool) {
@@ -785,6 +847,7 @@ struct ChronicleSettings: View {
                 Toggle("剪贴板文本与粘贴去向", isOn: $controller.recordClipboard)
                 Toggle("识别截图文字", isOn: $controller.recordClipboardImageOCR)
                     .disabled(!controller.recordClipboard)
+                Toggle("记录本地产出（Git 提交与 AI 会话）", isOn: $controller.recordExternalOutputs)
             } header: {
                 Text("记录内容")
             } footer: {
@@ -819,6 +882,7 @@ struct ChronicleSettings: View {
                 LabeledContent("关键帧（近 30 天）", value: "\(controller.stats.totalKeyframes) 张")
                 LabeledContent("占用空间", value: Self.formatBytes(controller.stats.databaseBytes + controller.stats.keyframesDirBytes))
                 HStack(spacing: 10) {
+                    Button("生成今日切片") { controller.generateTodayDigestNow() }
                     Button("刷新") { controller.refreshStats() }
                     Button("清空今日") { controller.clearToday() }
                     Button("清空全部", role: .destructive) { controller.clearAll() }
@@ -832,7 +896,7 @@ struct ChronicleSettings: View {
 
                 DisclosureGroup("本机 AI 查询命令", isExpanded: $ui.showCLI) {
                     VStack(alignment: .leading, spacing: 8) {
-                        Text(verbatim: "mokuku-chronicle stats --json\nmokuku-chronicle timeline --domain input --limit 20 --json\nmokuku-chronicle query \"飞书\" --days 7 --json\nmokuku-chronicle keyframes --json\nmokuku-chronicle usage --json\nmokuku-chronicle export --days 7 --format markdown")
+                        Text(verbatim: "mokuku-chronicle stats --json\nmokuku-chronicle digest --date \(ChronicleStore.dayKey(for: Date()))\nmokuku-chronicle timeline --domain output --limit 20 --json\nmokuku-chronicle timeline --domain input --limit 20 --json\nmokuku-chronicle query \"飞书\" --days 7 --json\nmokuku-chronicle keyframes --json\nmokuku-chronicle usage --json\nmokuku-chronicle export --days 7 --format markdown")
                             .font(.system(.caption, design: .monospaced))
                             .textSelection(.enabled)
                             .frame(maxWidth: .infinity, alignment: .leading)
