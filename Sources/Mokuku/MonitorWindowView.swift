@@ -364,7 +364,7 @@ struct PreviewReminderEffect: View {
                 var fontSize = min(180, image.width * scale, region.height * 0.37)
                 while fontSize >= (opacity < 0.5 ? 11 : 18) {
                     let text = context.resolve(Text(verbatim: word)
-                        .font(Self.comicFontRegistered ? .custom("ZCOOLKuaiLe-Regular", size: fontSize)
+                        .font(Self.comicFontRegistered ? .custom(CompanionLettering.postScriptName, size: fontSize)
                             : .system(size: fontSize, weight: .black, design: .rounded))
                         .foregroundColor(.white.opacity(opacity)))
                     let measured = text.measure(in: CGSize(width: 4096, height: 1024))

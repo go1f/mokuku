@@ -14,10 +14,6 @@ The bundled inference runtime also contains dependencies required by these packa
 
 No camera images, personal calibration data, or machine-specific validation reports are included in the release.
 
-## ZCOOL KuaiLe
+## LXGW Marker Gothic (霞鹜漫黑)
 
-Background reminders use [ZCOOL KuaiLe](https://github.com/googlefonts/zcool-kuaile). See the [SIL Open Font License](App/Assets/Fonts/OFL.txt).
-
-## Smiley Sans (得意黑)
-
-Kuku-HUD uses the unmodified [Smiley Sans Oblique 2.0.1](https://github.com/atelier-anchor/smiley-sans/releases/tag/v2.0.1) by atelierAnchor, copyright © 2022–2024. The [SIL Open Font License 1.1](App/Assets/Fonts/SmileySans-OFL.txt) is bundled at `Contents/Resources/Fonts/SmileySans-OFL.txt`.
+Mokuku's hand-drawn headings, reminders, and Cantonese companion bubbles use the unmodified [LXGW Marker Gothic 1.016](https://github.com/lxgw/LxgwMarkerGothic) derived from Tanugo, licensed under the [SIL Open Font License 1.1](App/Assets/Fonts/LXGWMarkerGothic-OFL.txt). It covers 18,000+ glyphs including Simplified Chinese, Traditional Chinese, and Cantonese colloquial characters used in the app.

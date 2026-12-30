@@ -1,4 +1,5 @@
 import AppKit
+import CoreText
 import SwiftUI
 import PostureCore
 
@@ -439,6 +440,42 @@ enum CompanionHostChecks {
             attentionStorageURL: tempCheckDir.appendingPathComponent("attention-ledger.json")
         )
         try require(thread.trafficMode == .off, "Default traffic mode must be .off for zero unsolicited requests")
+        try require(thread.modelBaseURL.isEmpty && thread.modelName.isEmpty, "Fresh install must keep model URL and name empty")
+        // 核验捆绑字体 LXGWMarkerGothic-Regular 完整覆盖项目内核心粤语与口语字形（零缺字回退）
+        try require(MokukuTheme.markerGothicRegistered, "Bundled LXGWMarkerGothic-Regular font failed to register")
+        let ctFont = CTFontCreateWithName(MokukuTheme.markerGothicPostScriptName as CFString, 20, nil)
+        let cantoneseCheck = Array("慢慢嚟唔使急差一啲啲就咁好喇返啦盯咗冇嘅喺嘢")
+        var utf16 = cantoneseCheck.flatMap { Array(String($0).utf16) }
+        var glyphs = [CGGlyph](repeating: 0, count: utf16.count)
+        let allMapped = CTFontGetGlyphsForCharacters(ctFont, &utf16, &glyphs, utf16.count)
+        try require(allMapped && !glyphs.contains(0), "Bundled font is missing Cantonese glyphs")
+        // 核验 2.5.x 老版本升级无感补全默认地址且尊重升级后的主动清空与自定义地址
+        do {
+            let migSuite = "Mokuku.Migration.Check." + UUID().uuidString
+            let migDefaults = UserDefaults(suiteName: migSuite)!
+            defer { migDefaults.removePersistentDomain(forName: migSuite) }
+            migDefaults.set("unlimited", forKey: "thread.model.trafficMode")
+            let upgraded = MokukuThread(defaults: migDefaults, useKeychain: false,
+                                        memoryStorageURL: tempCheckDir.appendingPathComponent("mig-mem1.json"),
+                                        attentionStorageURL: tempCheckDir.appendingPathComponent("mig-att1.json"))
+            try require(upgraded.modelBaseURL == "http://127.0.0.1:3425/v1" && upgraded.modelName == "group/bg-worker",
+                        "Legacy 2.5.x upgrade must auto-fill local Magpie defaults")
+            upgraded.modelBaseURL = ""
+            let reopened = MokukuThread(defaults: migDefaults, useKeychain: false,
+                                        memoryStorageURL: tempCheckDir.appendingPathComponent("mig-mem2.json"),
+                                        attentionStorageURL: tempCheckDir.appendingPathComponent("mig-att2.json"))
+            try require(reopened.modelBaseURL.isEmpty, "Cleared model URL must stay empty after migration flag is set")
+
+            let customSuite = "Mokuku.Custom.Check." + UUID().uuidString
+            let customDefaults = UserDefaults(suiteName: customSuite)!
+            defer { customDefaults.removePersistentDomain(forName: customSuite) }
+            customDefaults.set("unlimited", forKey: "thread.model.trafficMode")
+            customDefaults.set("https://custom.example/v1", forKey: "thread.model.baseURL")
+            let customThread = MokukuThread(defaults: customDefaults, useKeychain: false,
+                                            memoryStorageURL: tempCheckDir.appendingPathComponent("mig-mem3.json"),
+                                            attentionStorageURL: tempCheckDir.appendingPathComponent("mig-att3.json"))
+            try require(customThread.modelBaseURL == "https://custom.example/v1", "Existing custom URL must not be overwritten")
+        }
         thread.applyLocalMagpiePreset()
         try require(thread.modelBaseURL == "http://127.0.0.1:3425/v1" && thread.modelName == "group/bg-worker" && thread.trafficMode == .smart)
         thread.openPayloadPreview()

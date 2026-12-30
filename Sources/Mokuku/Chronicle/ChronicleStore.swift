@@ -584,6 +584,8 @@ actor ChronicleStore {
         var appStats: [String: (seconds: Double, count: Int)] = [:]
         var commits: [ChronicleDigestInput.GitCommitItem] = []
         var sessions: [ChronicleDigestInput.AISessionItem] = []
+        var seenCommits: Set<String> = []
+        var seenSessions: Set<String> = []
 
         var stmt: OpaquePointer?
         if sqlite3_prepare_v2(
@@ -661,10 +663,17 @@ actor ChronicleStore {
                     if kind == "git_commit" {
                         let repo = (meta?["repo"] as? String) ?? (bodyText.isEmpty ? appName : bodyText)
                         let hash = (meta?["hash"] as? String) ?? ""
-                        commits.append(.init(repo: repo, subject: title, shortHash: hash))
+                        let dedupKey = hash.isEmpty ? title.lowercased() : hash.lowercased()
+                        if seenCommits.insert(dedupKey).inserted {
+                            commits.append(.init(repo: repo, subject: title, shortHash: hash))
+                        }
                     } else if kind == "ai_session" {
+                        guard !ChronicleDigestBuilder.isNoiseAISessionTitle(title) else { continue }
                         let src = (meta?["source"] as? String) ?? appName
-                        sessions.append(.init(source: src, title: title))
+                        let dedupKey = "\(src.lowercased())|\(title.lowercased())"
+                        if seenSessions.insert(dedupKey).inserted {
+                            sessions.append(.init(source: src, title: title))
+                        }
                     }
                 default:
                     break
@@ -1067,6 +1076,28 @@ actor ChronicleStore {
         _ = await store.recordEvent(ChronicleIncomingEvent(
             timestamp: now,
             domain: "input",
+            kind: "utterance",
+            appName: "Antigravity",
+            title: "文本输入",
+            bodyText: "把用户shu'j"
+        ))
+        _ = await store.recordEvent(ChronicleIncomingEvent(
+            timestamp: now,
+            domain: "output",
+            kind: "ai_session",
+            appName: "dsh",
+            title: "dsh 会话 · cache"
+        ))
+        _ = await store.recordEvent(ChronicleIncomingEvent(
+            timestamp: now,
+            domain: "output",
+            kind: "ai_session",
+            appName: "antigravity",
+            title: "antigravity 会话 · tempmediaStorage"
+        ))
+        _ = await store.recordEvent(ChronicleIncomingEvent(
+            timestamp: now,
+            domain: "input",
             kind: "clipboard_copy",
             appName: "Xcode",
             title: "剪贴板文本",
@@ -1088,6 +1119,9 @@ actor ChronicleStore {
               digestText.contains("0.5 分钟"),
               digestText.contains("自适应视觉变频调度器验证完成"),
               !digestText.contains("fansikan"),
+              !digestText.contains("把用户shu'j"),
+              !digestText.contains("cache"),
+              !digestText.contains("tempmediaStorage"),
               digestText.utf8.count <= 2400,
               let dAttrs = try? fm.attributesOfItem(atPath: digestURL.path),
               let dMode = dAttrs[.posixPermissions] as? NSNumber,

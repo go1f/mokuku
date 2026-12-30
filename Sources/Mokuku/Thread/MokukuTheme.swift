@@ -5,15 +5,16 @@ import SwiftUI
 /// Mokuku（墨咕）漫画星轨视觉系统：与小灰猫原画共用同一支炭黑蘸水笔、暖白漫画纸与朱砂印泥。
 /// 彻底废除脏雾块与卡片框，依靠「漫画双轮廓描边（炭黑墨心 + 纸白外廓）」在黑 IDE 与白文档上同等锐利通透。
 enum MokukuTheme {
-    // MARK: - 字体注册（得意黑主标题 × 站酷快乐体猫语 × 系统无衬线线索）
+    // MARK: - 字体注册（霞鹜漫黑：手绘漫画马克笔风，完整覆盖简繁与粤语常用字）
 
-    static let smileySansRegistered: Bool = {
-        registerFontIfNeeded(name: "SmileySans-Oblique")
+    static let markerGothicPostScriptName = "LXGWMarkerGothic-Regular"
+
+    static let markerGothicRegistered: Bool = {
+        registerFontIfNeeded(name: markerGothicPostScriptName)
     }()
 
-    static let comicFontRegistered: Bool = {
-        registerFontIfNeeded(name: "ZCOOLKuaiLe-Regular")
-    }()
+    static let smileySansRegistered: Bool = markerGothicRegistered
+    static let comicFontRegistered: Bool = markerGothicRegistered
 
     private static func registerFontIfNeeded(name: String) -> Bool {
         if NSFont(name: name, size: 20)?.fontName == name {
@@ -37,17 +38,17 @@ enum MokukuTheme {
         return NSFont(name: name, size: 20) != nil
     }
 
-    /// 动漫海报大字（恢复用户点名的「得意黑」），用于主任务与回程锚星的醒目标题。
+    /// 手绘漫画海报大字（霞鹜漫黑），用于主任务与回程锚星的醒目标题，完整覆盖简繁与粤语用字。
     static func headline(size: CGFloat) -> Font {
-        smileySansRegistered
-            ? .custom("SmileySans-Oblique", fixedSize: size)
+        markerGothicRegistered
+            ? .custom(markerGothicPostScriptName, fixedSize: size)
             : .system(size: size, weight: .heavy, design: .rounded)
     }
 
-    /// 小灰猫发飙插话、拟声词与低频粤语旁白专用字体（站酷快乐体）。
+    /// 小灰猫气泡、拟声词与低频粤语旁白字体（霞鹜漫黑）。
     static func catVoice(size: CGFloat) -> Font {
-        comicFontRegistered
-            ? .custom("ZCOOLKuaiLe-Regular", fixedSize: size)
+        markerGothicRegistered
+            ? .custom(markerGothicPostScriptName, fixedSize: size)
             : .system(size: size, weight: .heavy, design: .rounded)
     }
 

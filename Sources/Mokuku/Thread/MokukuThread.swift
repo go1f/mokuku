@@ -222,10 +222,31 @@ final class MokukuThread: NSObject, ObservableObject, NSMenuDelegate {
         self.pastBubbleReminder = defaults.object(forKey: "thread.pastBubbleReminder") as? Bool ?? true
 
         let defaultCfg = SemanticServiceConfig()
+        let rawMode = defaults.string(forKey: "thread.model.trafficMode")
+        // 兼容 2.5.x 老版本升级：旧版曾硬编码本机地址而不落盘，升级时仅对存在旧版痕迹且字段为空的情况自动补全一次。
+        let migrationKey = "thread.model.v25LegacyDefaultsMigrated"
+        if !defaults.bool(forKey: migrationKey) {
+            let hasLegacyUpgradeMarker =
+                (rawMode != nil && rawMode != ModelTrafficMode.off.rawValue) ||
+                defaults.object(forKey: "thread.telemetry.level") != nil ||
+                defaults.object(forKey: "nativeUpdateLastSuccess") != nil ||
+                defaults.object(forKey: "thread.titles") != nil
+            if hasLegacyUpgradeMarker {
+                let storedURL = defaults.string(forKey: "thread.model.baseURL")?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let storedModel = defaults.string(forKey: "thread.model.name")?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let legacyPreset = SemanticServiceConfig.localMagpiePreset
+                if storedURL.isEmpty {
+                    defaults.set(legacyPreset.baseURL, forKey: "thread.model.baseURL")
+                }
+                if storedModel.isEmpty {
+                    defaults.set(legacyPreset.model, forKey: "thread.model.name")
+                }
+            }
+            defaults.set(true, forKey: migrationKey)
+        }
         self.modelBaseURL = defaults.string(forKey: "thread.model.baseURL") ?? defaultCfg.baseURL
         self.modelName = defaults.string(forKey: "thread.model.name") ?? defaultCfg.model
-        let rawMode = defaults.string(forKey: "thread.model.trafficMode") ?? defaultCfg.trafficMode.rawValue
-        self.trafficMode = ModelTrafficMode(rawValue: rawMode) ?? .off
+        self.trafficMode = ModelTrafficMode(rawValue: rawMode ?? defaultCfg.trafficMode.rawValue) ?? .off
 
         super.init()
         statusSubmenu.delegate = self

@@ -204,7 +204,7 @@ public enum ChronicleDigestBuilder {
         return String(single.prefix(max(1, limit - 1))) + "…"
     }
 
-    /// 过滤未上屏残缺拼音碎片（如 "yiqi"、"fansikan"、"hi zuo ok"）、URL 与裸路径，仅保留有语义价值的焦点摘录。
+    /// 过滤未上屏残缺拼音碎片（如 "yiqi"、"fansikan"、"又是he"、"把用户shu'j"、"左侧的o'p"）、URL 与裸路径。
     public static func isMeaningfulHighlight(_ raw: String) -> Bool {
         let text = raw
             .replacingOccurrences(of: "\r", with: " ")
@@ -213,6 +213,11 @@ public enum ChronicleDigestBuilder {
         guard text.count >= 4 else { return false }
         let lower = text.lowercased()
         if lower.hasPrefix("http://") || lower.hasPrefix("https://") || lower.hasPrefix("/") || lower.hasPrefix("~/") {
+            return false
+        }
+
+        // 拦截中英混排的未上屏拼音尾巴（无空格紧邻汉字后的纯小写拼音/撇号）
+        if hasUncommittedPinyinTail(text) {
             return false
         }
 
@@ -259,6 +264,70 @@ public enum ChronicleDigestBuilder {
             return text.count >= 14 && spaceCount >= 2
         }
         return cjkCount >= 1 && text.count >= 4
+    }
+
+    private static func hasUncommittedPinyinTail(_ text: String) -> Bool {
+        func isCJK(_ s: Unicode.Scalar) -> Bool {
+            (0x4E00...0x9FFF).contains(s.value) || (0x3400...0x4DBF).contains(s.value)
+        }
+        let scalars = Array(text.unicodeScalars)
+        // 规则 1：任意位置出现「汉字紧跟纯小写拼音+撇号片段」（如 "左侧的o'p"、"把用户shu'j"）
+        for i in 0..<scalars.count where isCJK(scalars[i]) {
+            var j = i + 1
+            var lowerCount = 0
+            var hasApostrophe = false
+            while j < scalars.count {
+                let v = scalars[j].value
+                if (0x61...0x7A).contains(v) {
+                    lowerCount += 1
+                    j += 1
+                } else if scalars[j] == "'" && lowerCount > 0 {
+                    hasApostrophe = true
+                    j += 1
+                } else {
+                    break
+                }
+            }
+            if hasApostrophe && lowerCount >= 2 {
+                return true
+            }
+        }
+        // 规则 2：短句（<= 12 字符）末尾为「汉字无空格紧邻 1–6 个纯小写 ASCII 字母/撇号」（如 "又是he"、"为什么b"）
+        if text.count <= 12, !scalars.isEmpty {
+            var end = scalars.count - 1
+            var tailCount = 0
+            while end >= 0 {
+                let s = scalars[end]
+                if (0x61...0x7A).contains(s.value) || s == "'" {
+                    tailCount += 1
+                    end -= 1
+                } else {
+                    break
+                }
+            }
+            if tailCount >= 1 && tailCount <= 6 && end >= 0 && isCJK(scalars[end]) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static let noiseAISessionDirNames: Set<String> = [
+        "cache", "caches", "storage", "storages", "tempmediastorage",
+        "logs", "log", "tmp", "temp", "blobs", "backup", "backups",
+        "integrations", "kuku-tools", "kuku-topic-index",
+        "plugins", "skills", "bin", "lib", "node_modules", "models", "state", "config"
+    ]
+
+    /// 识别本地 AI 缓存/存储/临时目录噪音会话名（兼顾目录名与历史落库标题 `"dsh 会话 · cache"`）。
+    public static func isNoiseAISessionTitle(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return true }
+        let segment = trimmed.components(separatedBy: " · ").last?.trimmingCharacters(in: .whitespacesAndNewlines) ?? trimmed
+        let lower = segment.lowercased()
+        if noiseAISessionDirNames.contains(lower) { return true }
+        if lower.hasPrefix("temp") || lower.hasPrefix("cache") { return true }
+        return false
     }
 
     /// 兼容解析 V2.5–V2.6 历史 `body_state` 的 `bodyText`（形如 `"seated=1.00 roll=-2.1° shoulder=+0.8° strain=15s"`）。

@@ -14,12 +14,6 @@ final class ExternalOutputCollector: @unchecked Sendable {
     private static let sensitiveNameFragments = [
         "credential", "secret", "token", "key", "auth", "env", "attachment", "cookie", "password", "keychain"
     ]
-    private static let excludedSessionDirNames: Set<String> = [
-        "cache", "caches", "storage", "storages", "tempmediastorage",
-        "logs", "log", "tmp", "temp", "blobs", "backup", "backups",
-        "integrations", "kuku-tools", "kuku-topic-index",
-        "plugins", "skills", "bin", "lib", "node_modules", "models", "state", "config"
-    ]
 
     private let queue = DispatchQueue(label: "com.kojyufu.mokuku.chronicle.l5", qos: .utility)
     private let lock = NSLock()
@@ -192,8 +186,7 @@ final class ExternalOutputCollector: @unchecked Sendable {
                 let name = item.lastPathComponent
                 let lower = name.lowercased()
                 if Self.sensitiveNameFragments.contains(where: { lower.contains($0) }) ||
-                   Self.excludedSessionDirNames.contains(lower) ||
-                   lower.hasPrefix("temp") || lower.hasPrefix("cache") {
+                   ChronicleDigestBuilder.isNoiseAISessionTitle(name) {
                     continue
                 }
                 guard let vals = try? item.resourceValues(forKeys: [.isDirectoryKey, .contentModificationDateKey]),
