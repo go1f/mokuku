@@ -166,6 +166,8 @@ struct ChecksMain {
             ("clipboard store dedup pin prune and persistence", workspaceClipboard.clipboardStoreDedupPinAndPersistence),
             ("multi-browser tab fusion and fallback", workspaceClipboard.multiBrowserFusion),
             ("switcher gesture quick tap vs hold search", workspaceClipboard.switcherGestureQuickTap),
+            ("switcher tap session races", workspaceClipboard.switcherTapSessionRaces),
+            ("switcher fallback current pinning and selection", workspaceClipboard.switcherFallbackCurrentPinningAndSelection),
             ("plugin semver version comparison", workspaceClipboard.pluginVersionCompare),
             ("secret redactor and password context", chronicleInput.secretRedaction),
             ("utterance buffer lifecycle and IME commit", chronicleInput.utteranceBufferLifecycle),

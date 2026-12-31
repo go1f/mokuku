@@ -388,4 +388,119 @@ struct WorkspaceClipboardChecks {
         expectFalse(PluginVersionCompare.isNewer("2.5.0", than: "2.5.0"))
         expectFalse(PluginVersionCompare.isNewer("2.4.9", than: "2.5.0"))
     }
+
+    func switcherTapSessionRaces() throws {
+        var state = SwitcherTapSessionState()
+
+        // 1. 快速连按两代竞态：gen 1 的延迟 close 不得抹掉 gen 2 的 holdSessionActive
+        let g1 = state.onTriggerTabDown(modifier: .command, at: 10.00)
+        expectEqual(g1, 1)
+        expectTrue(state.holdSessionActive)
+        expectTrue(state.consumeSwallowedTabKeyUp())
+        expectFalse(state.consumeSwallowedTabKeyUp())
+        let rel1 = state.onModifierFlagsChanged(activeModifierStillHeld: false)
+        expectEqual(rel1, 1)
+        expectTrue(state.isGenerationRecordedReleased(1))
+        expectFalse(state.holdSessionActive)
+
+        // gen 2 已按下，但 gen 1 的主线程 commitSelection 晚到并调用 setPanelState(open: false, forGeneration: 1)
+        let g2 = state.onTriggerTabDown(modifier: .command, at: 10.05)
+        expectEqual(g2, 2)
+        expectTrue(state.holdSessionActive)
+        state.setPanelState(open: false, holdMode: false, forGeneration: 1)
+        expectTrue(state.holdSessionActive)
+        let rel2 = state.onModifierFlagsChanged(activeModifierStillHeld: false)
+        expectEqual(rel2, 2)
+        expectTrue(state.isGenerationRecordedReleased(2))
+
+        // 2. onTapDisabled 在修饰键已松开时释放卡死会话
+        let g3 = state.onTriggerTabDown(modifier: .command, at: 11.00)
+        expectEqual(g3, 3)
+        expectNil(state.onTapDisabled(activeModifierStillHeld: true))
+        expectTrue(state.holdSessionActive)
+        expectEqual(state.onTapDisabled(activeModifierStillHeld: false), 3)
+        expectFalse(state.holdSessionActive)
+
+        // 3. 孤儿超时（!isPanelOpen && > 1.0s）自动开启新代次
+        let g4 = state.onTriggerTabDown(modifier: .command, at: 20.00)
+        expectEqual(g4, 4)
+        let g5 = state.onTriggerTabDown(modifier: .command, at: 21.50)
+        expectEqual(g5, 5)
+        expectTrue(state.holdSessionActive)
+    }
+
+    func switcherFallbackCurrentPinningAndSelection() throws {
+        let chromeRaw = "1\u{1F}1\u{1F}1\u{1F}Docs\u{1F}https://docs.example.com\u{1E}" +
+            "1\u{1F}2\u{1F}0\u{1F}Issue\u{1F}https://github.com/go1f/mokuku\u{1E}"
+        let tabs = SwitcherMRUTracker.parseBrowserTabsOutput(chromeRaw, browser: .chrome)
+        let winAG = SwitcherItem(
+            id: "win:99:1", title: "Antigravity", subtitle: "", appName: "Antigravity",
+            bundleID: "com.google.antigravity", displayName: "",
+            kind: .window(pid: 99, windowNumber: 1, bundleID: "com.google.antigravity", appName: "Antigravity", title: "Antigravity", displayName: "", isMinimized: false)
+        )
+        let winChrome = SwitcherItem(
+            id: "win:20:1", title: "Chrome", subtitle: "", appName: "Google Chrome",
+            bundleID: SupportedBrowser.chrome.bundleID, displayName: "",
+            kind: .window(pid: 20, windowNumber: 1, bundleID: SupportedBrowser.chrome.bundleID, appName: "Google Chrome", title: "Chrome", displayName: "", isMinimized: false)
+        )
+        let winFinder = SwitcherItem(
+            id: "win:30:1", title: "Finder", subtitle: "", appName: "Finder",
+            bundleID: "com.apple.finder", displayName: "",
+            kind: .window(pid: 30, windowNumber: 1, bundleID: "com.apple.finder", appName: "Finder", title: "Finder", displayName: "", isMinimized: false)
+        )
+
+        var tracker = SwitcherMRUTracker()
+        tracker.recordWindowFocus(key: "win:99:1", at: 500)
+        tracker.recordChromeTabFocus(key: tabs[1].mruKey, at: 400)
+        // 模拟浏览器当前标签 URL 刚变化导致 activeBrowserTabKeys 未命中：凭 activeAppBundleID 将 isActive 标签置顶至 index 0
+        let orderedChrome = tracker.buildOrderedItems(
+            windows: [winAG, winChrome, winFinder],
+            browserTabs: tabs,
+            enabledBrowsers: [.chrome],
+            activeWindowKey: nil,
+            activeBrowserTabKeys: [.chrome: "chrome:1:https://stale-url.example.com"],
+            activeAppBundleID: SupportedBrowser.chrome.bundleID
+        )
+        expectEqual(orderedChrome[0].id, tabs[0].mruKey)
+        expectEqual(orderedChrome[1].id, "win:99:1")
+        expectEqual(
+            SwitcherMRUTracker.initialSelectionIndex(
+                items: orderedChrome,
+                activeWindowKey: nil,
+                activeAppBundleID: SupportedBrowser.chrome.bundleID
+            ),
+            1
+        )
+
+        // 模拟过期 activeWindowKey 不在列表中：仍凭 activeAppBundleID 把当前前台应用置顶至 index 0
+        tracker.recordWindowFocus(key: "win:30:1", at: 300)
+        let orderedStale = tracker.buildOrderedItems(
+            windows: [winAG, winFinder],
+            browserTabs: [],
+            enabledBrowsers: [],
+            activeWindowKey: "win:30:9999",
+            activeBrowserTabKeys: [:],
+            activeAppBundleID: "com.apple.finder"
+        )
+        expectEqual(orderedStale[0].id, "win:30:1")
+        expectEqual(orderedStale[1].id, "win:99:1")
+        expectEqual(
+            SwitcherMRUTracker.initialSelectionIndex(
+                items: orderedStale,
+                activeWindowKey: "win:30:9999",
+                activeAppBundleID: "com.apple.finder"
+            ),
+            1
+        )
+
+        // 当前前台应用完全不在列表中时，默认直接选 index 0（上一个有效窗口）
+        expectEqual(
+            SwitcherMRUTracker.initialSelectionIndex(
+                items: [winAG, winFinder],
+                activeWindowKey: "win:77:1",
+                activeAppBundleID: "com.unknown.app"
+            ),
+            0
+        )
+    }
 }

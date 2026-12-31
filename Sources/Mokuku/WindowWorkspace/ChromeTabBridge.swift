@@ -40,6 +40,20 @@ final class BrowserTabBridge: @unchecked Sendable {
     private var _tabsByBrowser: [SupportedBrowser: [BrowserTabRecord]] = [:]
     private var _activeKeyByBrowser: [SupportedBrowser: String] = [:]
     private var _statusByBrowser: [SupportedBrowser: BrowserAutomationStatus] = [:]
+    private var _activationEpochByBrowser: [SupportedBrowser: UInt64] = [:]
+
+    func markOptimisticActiveTab(browser: SupportedBrowser, tabKey: String) {
+        lock.lock()
+        _activeKeyByBrowser[browser] = tabKey
+        _activationEpochByBrowser[browser] = (_activationEpochByBrowser[browser] ?? 0) &+ 1
+        lock.unlock()
+    }
+
+    func cachedTabCount(for browser: SupportedBrowser) -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return _tabsByBrowser[browser]?.count ?? 0
+    }
 
     func warmUpScriptingRuntime() {
         guard !WindowWorkspaceExtension.disableSystemHooksForTesting else { return }
@@ -314,6 +328,10 @@ final class BrowserTabBridge: @unchecked Sendable {
                 }
             }
 
+            self.lock.lock()
+            let startEpoch = self._activationEpochByBrowser[browser] ?? 0
+            self.lock.unlock()
+
             let scriptSource = Self.readTabsScript(for: browser)
             var errorDict: NSDictionary?
             let result = NSAppleScript(source: scriptSource)?.executeAndReturnError(&errorDict)
@@ -332,14 +350,21 @@ final class BrowserTabBridge: @unchecked Sendable {
 
             let raw = result?.stringValue ?? ""
             let parsed = SwitcherMRUTracker.parseBrowserTabsOutput(raw, browser: browser)
-            let activeKey = parsed.first(where: { $0.isActive })?.mruKey
+            let parsedActiveKey = parsed.first(where: { $0.isActive })?.mruKey
 
             self.lock.lock()
             self._tabsByBrowser[browser] = parsed
-            self._activeKeyByBrowser[browser] = activeKey
             self._statusByBrowser[browser] = .authorized
+            let effectiveActiveKey: String?
+            if (self._activationEpochByBrowser[browser] ?? 0) == startEpoch {
+                self._activeKeyByBrowser[browser] = parsedActiveKey
+                effectiveActiveKey = parsedActiveKey
+            } else {
+                // 刷新期间发生了新的主动切标签：保留乐观 activeKey，绝不回滚成旧标签
+                effectiveActiveKey = self._activeKeyByBrowser[browser]
+            }
             self.lock.unlock()
-            completion(parsed, activeKey, .authorized)
+            completion(parsed, effectiveActiveKey, .authorized)
         }
     }
 
@@ -350,6 +375,7 @@ final class BrowserTabBridge: @unchecked Sendable {
         tabURL: String = "",
         tabTitle: String = "",
         alreadyOptimisticallyActivated: Bool = false,
+        activationToken: UInt64? = nil,
         completion: (@Sendable (Bool) -> Void)? = nil
     ) {
         if WindowWorkspaceExtension.disableSystemHooksForTesting {
@@ -362,6 +388,10 @@ final class BrowserTabBridge: @unchecked Sendable {
         }
 
         activateQueue.async {
+            if let token = activationToken, !WindowAXController.isActivationTokenCurrent(token) {
+                completion?(false)
+                return
+            }
             let scriptSource = Self.activateTabScript(
                 for: browser,
                 windowID: windowID,
@@ -374,14 +404,22 @@ final class BrowserTabBridge: @unchecked Sendable {
             let ok = errorDict == nil && reply.hasPrefix("OK|")
             let matchedTitle = ok ? String(reply.dropFirst(3)).trimmingCharacters(in: .whitespacesAndNewlines) : ""
             let preferredTitle = matchedTitle.isEmpty ? tabTitle : matchedTitle
+            if let token = activationToken, !WindowAXController.isActivationTokenCurrent(token) {
+                completion?(ok)
+                return
+            }
             Task { @MainActor in
+                if let token = activationToken, !WindowAXController.isActivationTokenCurrent(token) {
+                    return
+                }
                 let isFront = NSRunningApplication.runningApplications(withBundleIdentifier: browser.bundleID)
                     .contains(where: { $0.isActive })
                 let needsRaise = !alreadyOptimisticallyActivated || !isFront || (ok && !matchedTitle.isEmpty && matchedTitle != tabTitle)
                 if needsRaise {
                     WindowAXController.activateBrowserWindowReliably(
                         bundleID: browser.bundleID,
-                        preferredTitle: preferredTitle
+                        preferredTitle: preferredTitle,
+                        existingToken: activationToken
                     )
                 }
             }

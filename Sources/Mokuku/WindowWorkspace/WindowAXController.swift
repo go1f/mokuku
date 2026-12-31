@@ -23,7 +23,22 @@ func axWindowNumber(for element: AXUIElement) -> UInt32? {
 @MainActor
 final class WindowAXController {
     nonisolated static let axFocusQueue = DispatchQueue(label: "com.kojyufu.mokuku.window-focus", qos: .userInteractive)
+    private nonisolated static let activationTokenLock = NSLock()
+    private nonisolated(unsafe) static var _activationToken: UInt64 = 0
     private var undoHistory = WindowUndoHistory(maxDepth: 10)
+
+    nonisolated static func bumpActivationToken() -> UInt64 {
+        activationTokenLock.lock()
+        defer { activationTokenLock.unlock() }
+        _activationToken &+= 1
+        return _activationToken
+    }
+
+    nonisolated static func isActivationTokenCurrent(_ token: UInt64) -> Bool {
+        activationTokenLock.lock()
+        defer { activationTokenLock.unlock() }
+        return _activationToken == token
+    }
 
     static var isAccessibilityTrusted: Bool {
         AXIsProcessTrusted()
@@ -148,11 +163,21 @@ final class WindowAXController {
         activateApplicationReliably(app, targetWindow: nil)
     }
 
-    static func activateBrowserWindowReliably(bundleID: String, preferredTitle: String, cachedElement: AXUIElement? = nil) {
+    @discardableResult
+    static func activateBrowserWindowReliably(
+        bundleID: String,
+        preferredTitle: String,
+        cachedElement: AXUIElement? = nil,
+        existingToken: UInt64? = nil
+    ) -> UInt64 {
+        if let existingToken, !isActivationTokenCurrent(existingToken) {
+            return existingToken
+        }
+        let token = existingToken ?? bumpActivationToken()
         let myPID = ProcessInfo.processInfo.processIdentifier
         guard let app = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
             .first(where: { !$0.isTerminated && $0.processIdentifier != myPID }) else {
-            return
+            return token
         }
         let pid = app.processIdentifier
         let needle = preferredTitle.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -160,35 +185,40 @@ final class WindowAXController {
         activateAppKitOnly(app)
         if isAccessibilityTrusted {
             axFocusQueue.async {
+                guard Self.isActivationTokenCurrent(token) else { return }
                 let appEl = AXUIElementCreateApplication(pid)
-                AXUIElementSetMessagingTimeout(appEl, 0.08)
+                AXUIElementSetMessagingTimeout(appEl, 0.20)
                 let matchedWindow = Self.resolveBrowserWindow(
                     appEl: appEl,
                     preferredTitle: needle,
                     cachedElement: cachedElement
                 )
+                guard Self.isActivationTokenCurrent(token) else { return }
                 Self.performAXRaise(appEl: appEl, targetWindow: matchedWindow)
             }
         }
-        scheduleActivationConfirmation(app: app, pid: pid, resolveWindow: { appEl in
+        scheduleActivationConfirmation(app: app, pid: pid, token: token, resolveWindow: { appEl in
             Self.resolveBrowserWindow(appEl: appEl, preferredTitle: needle, cachedElement: cachedElement)
         })
+        return token
     }
 
     static func activateApplicationReliably(_ app: NSRunningApplication, targetWindow: AXUIElement? = nil) {
         guard !app.isTerminated else { return }
+        let token = bumpActivationToken()
         let pid = app.processIdentifier
         activateAppKitOnly(app)
 
         if isAccessibilityTrusted {
             axFocusQueue.async {
+                guard Self.isActivationTokenCurrent(token) else { return }
                 let appEl = AXUIElementCreateApplication(pid)
-                AXUIElementSetMessagingTimeout(appEl, 0.08)
+                AXUIElementSetMessagingTimeout(appEl, 0.20)
                 Self.performAXRaise(appEl: appEl, targetWindow: targetWindow)
             }
         }
 
-        scheduleActivationConfirmation(app: app, pid: pid, resolveWindow: { _ in targetWindow })
+        scheduleActivationConfirmation(app: app, pid: pid, token: token, resolveWindow: { _ in targetWindow })
     }
 
     private static func activateAppKitOnly(_ app: NSRunningApplication) {
@@ -203,19 +233,36 @@ final class WindowAXController {
     private static func scheduleActivationConfirmation(
         app: NSRunningApplication,
         pid: pid_t,
+        token: UInt64,
         resolveWindow: @escaping @Sendable (AXUIElement) -> AXUIElement?
     ) {
         // 35ms 后补发一次确认：解决多窗口应用（Chrome/VSCode/Finder）或后台 CGEventTap 触发时被旧窗盖住的问题
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.035) {
-            guard !app.isTerminated else { return }
+            guard Self.isActivationTokenCurrent(token), !app.isTerminated else { return }
             if !app.isActive {
                 _ = app.activate(options: [.activateIgnoringOtherApps])
             }
             guard isAccessibilityTrusted else { return }
             axFocusQueue.async {
+                guard Self.isActivationTokenCurrent(token) else { return }
                 let appEl = AXUIElementCreateApplication(pid)
-                AXUIElementSetMessagingTimeout(appEl, 0.08)
+                AXUIElementSetMessagingTimeout(appEl, 0.20)
                 let win = resolveWindow(appEl)
+                guard Self.isActivationTokenCurrent(token) else { return }
+                Self.performAXRaise(appEl: appEl, targetWindow: win, unminimize: false)
+            }
+        }
+        // 100ms 轻量兜底：仅当目标应用仍未成为前台时补发一次激活与置顶
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.100) {
+            guard Self.isActivationTokenCurrent(token), !app.isTerminated, !app.isActive else { return }
+            _ = app.activate(options: [.activateIgnoringOtherApps])
+            guard isAccessibilityTrusted else { return }
+            axFocusQueue.async {
+                guard Self.isActivationTokenCurrent(token) else { return }
+                let appEl = AXUIElementCreateApplication(pid)
+                AXUIElementSetMessagingTimeout(appEl, 0.20)
+                let win = resolveWindow(appEl)
+                guard Self.isActivationTokenCurrent(token) else { return }
                 Self.performAXRaise(appEl: appEl, targetWindow: win, unminimize: false)
             }
         }
@@ -265,18 +312,21 @@ final class WindowAXController {
 
     nonisolated private static func performAXRaise(appEl: AXUIElement, targetWindow: AXUIElement?, unminimize: Bool = true) {
         if unminimize, let targetWindow {
-            AXUIElementSetMessagingTimeout(targetWindow, 0.08)
+            AXUIElementSetMessagingTimeout(targetWindow, 0.20)
             var minVal: CFTypeRef?
             if AXUIElementCopyAttributeValue(targetWindow, kAXMinimizedAttribute as CFString, &minVal) == .success,
                (minVal as? Bool) == true {
                 AXUIElementSetAttributeValue(targetWindow, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
             }
         }
-        AXUIElementSetAttributeValue(appEl, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
         if let targetWindow {
-            AXUIElementSetMessagingTimeout(targetWindow, 0.08)
+            AXUIElementSetMessagingTimeout(targetWindow, 0.20)
             AXUIElementSetAttributeValue(targetWindow, kAXMainAttribute as CFString, kCFBooleanTrue)
             AXUIElementSetAttributeValue(targetWindow, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+            AXUIElementPerformAction(targetWindow, kAXRaiseAction as CFString)
+        }
+        AXUIElementSetAttributeValue(appEl, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+        if let targetWindow {
             AXUIElementPerformAction(targetWindow, kAXRaiseAction as CFString)
         }
     }
@@ -623,6 +673,7 @@ final class WindowAXController {
     }
 
     func focusWindow(pid: Int32, windowNumber: UInt32, title: String, cachedElement: AXUIElement? = nil) {
+        let token = Self.bumpActivationToken()
         let myPID = ProcessInfo.processInfo.processIdentifier
         if pid == myPID {
             guard let app = NSApp else { return }
@@ -644,19 +695,21 @@ final class WindowAXController {
 
         if Self.isAccessibilityTrusted {
             Self.axFocusQueue.async {
+                guard Self.isActivationTokenCurrent(token) else { return }
                 let appEl = AXUIElementCreateApplication(pid)
-                AXUIElementSetMessagingTimeout(appEl, 0.08)
+                AXUIElementSetMessagingTimeout(appEl, 0.20)
                 let resolved = Self.resolveTargetWindow(
                     appEl: appEl,
                     windowNumber: windowNumber,
                     title: title,
                     cachedElement: cachedElement
                 )
+                guard Self.isActivationTokenCurrent(token) else { return }
                 Self.performAXRaise(appEl: appEl, targetWindow: resolved)
             }
         }
 
-        Self.scheduleActivationConfirmation(app: app, pid: pid) { appEl in
+        Self.scheduleActivationConfirmation(app: app, pid: pid, token: token) { appEl in
             Self.resolveTargetWindow(appEl: appEl, windowNumber: windowNumber, title: title, cachedElement: cachedElement)
         }
     }
@@ -668,7 +721,7 @@ final class WindowAXController {
         cachedElement: AXUIElement?
     ) -> AXUIElement? {
         if let cachedElement {
-            AXUIElementSetMessagingTimeout(cachedElement, 0.06)
+            AXUIElementSetMessagingTimeout(cachedElement, 0.08)
             if windowNumber == 0 || axWindowNumber(for: cachedElement) == windowNumber {
                 return cachedElement
             }
@@ -689,7 +742,12 @@ final class WindowAXController {
         }) {
             return matched
         }
-        return cachedElement
+        let standard = windows.first(where: { win in
+            var ref: CFTypeRef?
+            let sub = (AXUIElementCopyAttributeValue(win, kAXSubroleAttribute as CFString, &ref) == .success ? ref as? String : nil) ?? ""
+            return sub.isEmpty || sub == (kAXStandardWindowSubrole as String)
+        })
+        return standard ?? cachedElement
     }
 
     // MARK: - 私有 AX 辅助

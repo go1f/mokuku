@@ -101,6 +101,90 @@ public enum SwitcherGestureAction: Equatable, Sendable {
     case none
 }
 
+public enum SwitcherModifierKind: String, Sendable {
+    case command
+    case option
+}
+
+/// 事件钩子按键会话与代次状态（纯值类型，便于确定性单测覆盖竞态与孤儿释放）。
+public struct SwitcherTapSessionState: Sendable {
+    public private(set) var isPanelOpen: Bool = false
+    public private(set) var isHoldMode: Bool = false
+    public private(set) var holdSessionActive: Bool = false
+    public private(set) var activeModifier: SwitcherModifierKind = .command
+    public private(set) var generation: UInt64 = 0
+    private var releasedGenerations: Set<UInt64> = []
+    private var lastTabDownUptime: Double = 0
+    private var swallowedTabKeyDown: Bool = false
+
+    public init() {}
+
+    public mutating func onTriggerTabDown(modifier: SwitcherModifierKind, at uptime: Double) -> UInt64 {
+        let isOrphanHold = holdSessionActive
+            && activeModifier == modifier
+            && !isPanelOpen
+            && (uptime - lastTabDownUptime) > 1.0
+        if holdSessionActive && activeModifier == modifier && !isOrphanHold {
+            lastTabDownUptime = uptime
+            swallowedTabKeyDown = true
+            return generation
+        }
+        generation &+= 1
+        holdSessionActive = true
+        activeModifier = modifier
+        releasedGenerations.remove(generation)
+        lastTabDownUptime = uptime
+        swallowedTabKeyDown = true
+        return generation
+    }
+
+    public mutating func consumeSwallowedTabKeyUp() -> Bool {
+        guard swallowedTabKeyDown else { return false }
+        swallowedTabKeyDown = false
+        return true
+    }
+
+    public mutating func onModifierFlagsChanged(activeModifierStillHeld: Bool) -> UInt64? {
+        guard holdSessionActive, !activeModifierStillHeld else { return nil }
+        return releaseCurrentSession()
+    }
+
+    public mutating func onTapDisabled(activeModifierStillHeld: Bool) -> UInt64? {
+        guard holdSessionActive, !activeModifierStillHeld else { return nil }
+        return releaseCurrentSession()
+    }
+
+    public mutating func setPanelState(open: Bool, holdMode: Bool, forGeneration: UInt64? = nil) {
+        isPanelOpen = open
+        isHoldMode = holdMode
+        if !open && (forGeneration == nil || forGeneration == generation) {
+            holdSessionActive = false
+        }
+    }
+
+    public func isGenerationRecordedReleased(_ gen: UInt64) -> Bool {
+        releasedGenerations.contains(gen)
+    }
+
+    public mutating func resetAll() {
+        isPanelOpen = false
+        isHoldMode = false
+        holdSessionActive = false
+        swallowedTabKeyDown = false
+        lastTabDownUptime = 0
+    }
+
+    private mutating func releaseCurrentSession() -> UInt64 {
+        holdSessionActive = false
+        releasedGenerations.insert(generation)
+        if releasedGenerations.count > 64 {
+            releasedGenerations.removeAll(keepingCapacity: true)
+            releasedGenerations.insert(generation)
+        }
+        return generation
+    }
+}
+
 public struct SwitcherGestureMachine: Sendable {
     public enum State: Equatable, Sendable {
         case idle
@@ -443,6 +527,35 @@ public struct SwitcherMRUTracker: Sendable {
             }
         }
 
+        if !combined.contains(where: \.isCurrent), let frontBundle = resolvedFrontBundleID {
+            if mergedBundleIDs.contains(frontBundle) {
+                let candidateIdx = combined.indices
+                    .filter { combined[$0].item.bundleID == frontBundle }
+                    .max { a, b in
+                        let ea = combined[a]
+                        let eb = combined[b]
+                        if ea.isActiveTab != eb.isActiveTab { return !ea.isActiveTab && eb.isActiveTab }
+                        if ea.score != eb.score { return ea.score < eb.score }
+                        return ea.originalOrder > eb.originalOrder
+                    }
+                if let candidateIdx {
+                    combined[candidateIdx].isCurrent = true
+                }
+            } else {
+                let candidateIdx = combined.indices
+                    .filter { combined[$0].item.bundleID == frontBundle }
+                    .max { a, b in
+                        let ea = combined[a]
+                        let eb = combined[b]
+                        if ea.score != eb.score { return ea.score < eb.score }
+                        return ea.originalOrder > eb.originalOrder
+                    }
+                if let candidateIdx {
+                    combined[candidateIdx].isCurrent = true
+                }
+            }
+        }
+
         combined.sort { a, b in
             if a.isCurrent != b.isCurrent { return a.isCurrent && !b.isCurrent }
             if a.score != b.score { return a.score > b.score }
@@ -472,6 +585,22 @@ public struct SwitcherMRUTracker: Sendable {
 
     public static func initialSelectionIndex(itemCount: Int) -> Int {
         itemCount >= 2 ? 1 : 0
+    }
+
+    public static func initialSelectionIndex(
+        items: [SwitcherItem],
+        activeWindowKey: String?,
+        activeAppBundleID: String?
+    ) -> Int {
+        guard items.count > 1 else { return 0 }
+        let first = items[0]
+        if let activeWindowKey, first.id == activeWindowKey {
+            return 1
+        }
+        if let activeAppBundleID, first.bundleID == activeAppBundleID {
+            return 1
+        }
+        return 0
     }
 
     /// 空白分词模糊搜索：支持子串命中（加权）与子序列命中，按匹配分 + 原 MRU 顺序排序。

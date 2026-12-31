@@ -763,11 +763,29 @@ enum CompanionHostChecks {
         wsInstance.switcher.prepareSessionForCheck(reverse: false)
         try require(!wsInstance.switcher.isPanelShownForCheck, "Panel must remain hidden during quick-tap preparation")
         try require(wsInstance.switcher.sessionItemIDsForCheck == ["win:101:1", "win:102:2"], "Session items should populate directly from cache")
-        try require(wsInstance.switcher.sessionSelectedIndexForCheck == 1, "Initial quick-tap selection should target MRU index 1")
+        let expectedInitial = SwitcherMRUTracker.initialSelectionIndex(
+            items: [winA, winB],
+            activeWindowKey: nil,
+            activeAppBundleID: NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+        )
+        try require(wsInstance.switcher.sessionSelectedIndexForCheck == expectedInitial, "Initial quick-tap selection should match frontmost window state")
         try require(wsInstance.switcher.filteredItems.isEmpty, "Quick-tap session preparation must not touch @Published filteredItems")
         wsInstance.switcher.revealPanelNow()
         try require(wsInstance.switcher.isPanelShownForCheck && wsInstance.switcher.filteredItems.map(\.id) == ["win:101:1", "win:102:2"], "revealPanelNow must publish session items to UI")
         wsInstance.switcher.close()
+
+        // 核验快按竞态修复：gen=1 停留在 armedNoPanel，随后 gen=2 以已松开修饰键到来，必须重置手势、不残留面板并稳定往返 A <-> B
+        wsInstance.switcher.handleTriggerTabForCheck(generation: 1, modifier: .command, alreadyReleasedOverride: false)
+        try require(wsInstance.switcher.isOpenForCheck && !wsInstance.switcher.isPanelShownForCheck, "gen=1 should enter armedNoPanel without showing panel")
+        wsInstance.switcher.handleTriggerTabForCheck(generation: 2, modifier: .command, alreadyReleasedOverride: true)
+        try require(!wsInstance.switcher.isOpenForCheck && !wsInstance.switcher.isPanelShownForCheck, "gen=2 immediate commit must close session cleanly without lingering panel")
+        let firstCommitted = wsInstance.switcher.lastCommittedKeyForCheck
+        try require(firstCommitted == "win:101:1" || firstCommitted == "win:102:2", "gen=2 must commit a valid window")
+        let expectedSecond = firstCommitted == "win:101:1" ? "win:102:2" : "win:101:1"
+        wsInstance.switcher.handleTriggerTabForCheck(generation: 3, modifier: .command, alreadyReleasedOverride: true)
+        try require(wsInstance.switcher.lastCommittedKeyForCheck == expectedSecond, "gen=3 quick tap must toggle to the opposite window (got \(wsInstance.switcher.lastCommittedKeyForCheck ?? "nil"), expected \(expectedSecond))")
+        wsInstance.switcher.handleTriggerTabForCheck(generation: 4, modifier: .command, alreadyReleasedOverride: true)
+        try require(wsInstance.switcher.lastCommittedKeyForCheck == firstCommitted, "gen=4 quick tap must toggle back to the first window")
         let wsConfigView = NSHostingView(rootView: WindowWorkspaceSettingsView(ext: wsInstance))
         wsConfigView.frame = NSRect(x: 0, y: 0, width: 520, height: 600)
         wsConfigView.layoutSubtreeIfNeeded()
