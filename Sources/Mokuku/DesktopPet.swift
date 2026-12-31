@@ -89,6 +89,9 @@ struct PetMenuPresentation: Equatable {
     private var coveredDisplays = Set<CGDirectDisplayID>()
     private var lastMenuPresentation: PetMenuPresentation?
     private let router = DisplayRouter()
+    private static let placementStoreKey = "desktopPet.placementsV2"
+    private var lastRestoredTopologyKey: String?
+    private var settledRestoreWork: DispatchWorkItem?
     private var screenObserver: NSObjectProtocol?
     private var workspaceObservers: [NSObjectProtocol] = []
     private var catView: CatCompanionView!
@@ -135,11 +138,7 @@ struct PetMenuPresentation: Equatable {
         }
         motion.attach(to: catView)
         screenObserver = NotificationCenter.default.addObserver(forName:NSApplication.didChangeScreenParametersNotification,object:nil,queue:.main) { [weak self] _ in
-            MainActor.assumeIsolated { guard let self else { return }
-                self.interruptHUD()
-                self.refreshEnvironment()
-                if !self.dragging && self.fullScreenReturn == nil { self.cancelHoverPeek(); self.restore() }
-                self.refreshEnvironment(); self.layout() }
+            MainActor.assumeIsolated { self?.handleScreenParametersChanged() }
         }
         for (name,reason) in [(NSWorkspace.willSleepNotification,MonitoringInterruption.systemSleep),
                               (NSWorkspace.screensDidSleepNotification,.displaySleep),
@@ -254,7 +253,11 @@ struct PetMenuPresentation: Equatable {
     }
     private func refreshVisibility() {
         guard allowsDisplay else { shutdownWindows(); publishState(); return }
-        if !placed { restore() }
+        let currentTopo = currentTopologyKey()
+        if !placed || lastRestoredTopologyKey != currentTopo {
+            restore()
+            scheduleSettledRestore()
+        }
         startEnvironmentTimer(); refreshEnvironment()
         showCat(); catView.synchronizePointer()
         updateRotation(); ensureTimer(); publishState()
@@ -493,22 +496,115 @@ struct PetMenuPresentation: Equatable {
         catView.edgeHint = nil; catView.cancelInteraction()
     }
     private func shutdownWindows() {
+        settledRestoreWork?.cancel(); settledRestoreWork = nil
         interruptHUD()
         cancelHoverPeek(); cancelInteractions(); catView.finishAnimations()
         if suppressed && !fullScreenPinned && !hoverPeeking && !peekReturning { settleFullScreenCompact() }
         motion.stop(); environmentTimer?.invalidate(); environmentTimer = nil; proximityTimer?.invalidate(); proximityTimer = nil
         cat.orderOut(nil); clearBubbleWindows(); updateRotation()
     }
+    private func connectedDisplayDescriptors() -> [ConnectedDisplayDescriptor] {
+        NSScreen.screens.map { router.descriptor($0) }
+    }
+    private func currentTopologyKey() -> String {
+        PetDisplayPlacementStore.topologyKey(for: connectedDisplayDescriptors())
+    }
+    private func loadPlacementStore() -> PetDisplayPlacementStore {
+        guard let data = defaults.data(forKey: Self.placementStoreKey),
+              let decoded = try? JSONDecoder().decode(PetDisplayPlacementStore.self, from: data) else {
+            return PetDisplayPlacementStore()
+        }
+        return decoded
+    }
+    private func persistPlacementStore(_ store: PetDisplayPlacementStore) {
+        if let data = try? JSONEncoder().encode(store) {
+            defaults.set(data, forKey: Self.placementStoreKey)
+        }
+    }
+    private func handleScreenParametersChanged() {
+        interruptHUD()
+        refreshEnvironment()
+        guard !dragging else { return }
+        if let saved = fullScreenReturn {
+            let connected = connectedDisplayDescriptors()
+            let store = loadPlacementStore()
+            let target = store.resolve(
+                connected: connected,
+                preferredFallbackID: NSScreen.main.map(router.identifier),
+                legacyScreenID: defaults.string(forKey: "desktopPet.screen"),
+                legacyX: defaults.object(forKey: "desktopPet.x") as? Double,
+                legacyY: defaults.object(forKey: "desktopPet.y") as? Double,
+                legacyEdge: defaults.string(forKey: "desktopPet.edge")
+            )
+            let targetScreen = target.flatMap { t in NSScreen.screens.first(where: { router.identifier($0) == t.display.id }) }
+            let targetDisplayID = targetScreen.map(PetFullscreenMonitor.displayID)
+            if let targetDisplayID, targetDisplayID != saved.display {
+                // 外接屏重连且记忆位置在另一块屏：解除内置屏全屏收纳状态，允许立刻迁回外接屏。
+                cancelHoverPeek()
+                fullScreenGeneration += 1; edgeTravel = nil; catView.finishAnimations()
+                fullScreenReturn = nil; automaticEdge = nil; suppressed = false; fullScreenPinned = false
+                cat.collectionBehavior = [.canJoinAllSpaces, .fullScreenNone, .ignoresCycle]
+                catView.fullScreenCompact = false; catView.breathes = enabled
+                restore()
+                scheduleSettledRestore()
+            }
+        } else {
+            cancelHoverPeek()
+            restore()
+            scheduleSettledRestore()
+        }
+        refreshEnvironment()
+        layout()
+    }
+    private func scheduleSettledRestore() {
+        settledRestoreWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, !self.dragging, self.fullScreenReturn == nil, self.allowsDisplay else { return }
+                self.restore()
+                self.refreshEnvironment()
+                self.layout()
+            }
+        }
+        settledRestoreWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.65, execute: work)
+    }
     private func restore() {
         guard fullScreenReturn == nil else { return }
         catView.finishAnimations()
-        let id = defaults.string(forKey:"desktopPet.screen")
-        guard let screen = NSScreen.screens.first(where:{ router.identifier($0) == id }) ?? NSScreen.main ?? NSScreen.screens.first else { return }
+        let screens = NSScreen.screens
+        guard !screens.isEmpty else { return }
+        let connected = screens.map { router.descriptor($0) }
+        var store = loadPlacementStore()
+        let legacyID = defaults.string(forKey: "desktopPet.screen")
+        let legacyX = defaults.object(forKey: "desktopPet.x") as? Double
+        let legacyY = defaults.object(forKey: "desktopPet.y") as? Double
+        let legacyEdge = defaults.string(forKey: "desktopPet.edge")
+        if store.seedLegacyIfNeeded(
+            screenID: legacyID,
+            x: legacyX,
+            y: legacyY,
+            edge: legacyEdge,
+            connected: connected,
+            now: Date().timeIntervalSince1970
+        ) {
+            persistPlacementStore(store)
+        }
+        let resolved = store.resolve(
+            connected: connected,
+            preferredFallbackID: NSScreen.main.map(router.identifier),
+            legacyScreenID: legacyID,
+            legacyX: legacyX,
+            legacyY: legacyY,
+            legacyEdge: legacyEdge
+        )
+        guard let resolved,
+              let screen = screens.first(where: { router.identifier($0) == resolved.display.id }) ?? NSScreen.main ?? screens.first else { return }
         let area = screen.visibleFrame.insetBy(dx:8,dy:8)
-        let x = defaults.object(forKey:"desktopPet.x") as? Double ?? 0.85
-        let y = defaults.object(forKey:"desktopPet.y") as? Double ?? 0.18
+        let x = resolved.x
+        let y = resolved.y
         expandedFrame = CGRect(x:area.minX+min(1,max(0,x))*max(0,area.width-PetPlacement.companionSize.width),y:area.minY+min(1,max(0,y))*max(0,area.height-PetPlacement.companionSize.height),width:PetPlacement.companionSize.width,height:PetPlacement.companionSize.height)
-        let edge = defaults.string(forKey:"desktopPet.edge").flatMap(PetEdge.init(rawValue:))
+        let edge = resolved.edge.flatMap(PetEdge.init(rawValue:))
         if let edge {
             behavior.fold(edge,using:&rng)
             cat.setFrame(PetEdgeBehavior.foldedFrame(side:edge,centerY:expandedFrame.midY,area:screen.visibleFrame),display:true)
@@ -519,15 +615,41 @@ struct PetMenuPresentation: Equatable {
             behavior.unfold(); cat.setFrame(expandedFrame,display:true); catView.setExpanded(from:nil,animated:false)
             updateFacing(screen:screen)
         }
+        lastRestoredTopologyKey = PetDisplayPlacementStore.topologyKey(for: connected)
         placed = true
     }
     private func savePlacement(screen: NSScreen) {
         guard fullScreenReturn == nil else { return }
         let area = screen.visibleFrame.insetBy(dx:8,dy:8)
-        defaults.set(router.identifier(screen),forKey:"desktopPet.screen")
-        defaults.set(min(1,max(0,(expandedFrame.minX-area.minX)/max(1,area.width-expandedFrame.width))),forKey:"desktopPet.x")
-        defaults.set(min(1,max(0,(expandedFrame.minY-area.minY)/max(1,area.height-expandedFrame.height))),forKey:"desktopPet.y")
-        defaults.set(behavior.edge?.rawValue,forKey:"desktopPet.edge")
+        let normX = min(1,max(0,(expandedFrame.minX-area.minX)/max(1,area.width-expandedFrame.width)))
+        let normY = min(1,max(0,(expandedFrame.minY-area.minY)/max(1,area.height-expandedFrame.height)))
+        let edgeRaw = behavior.edge?.rawValue
+        let connected = connectedDisplayDescriptors()
+        let desc = router.descriptor(screen)
+        let now = Date().timeIntervalSince1970
+
+        var store = loadPlacementStore()
+        // 升级后首次在离座内置屏拖动前，先把旧版全局键迁入 byScreenID，防止外接屏记录被本次写入抹掉。
+        _ = store.seedLegacyIfNeeded(
+            screenID: defaults.string(forKey: "desktopPet.screen"),
+            x: defaults.object(forKey: "desktopPet.x") as? Double,
+            y: defaults.object(forKey: "desktopPet.y") as? Double,
+            edge: defaults.string(forKey: "desktopPet.edge"),
+            connected: connected,
+            now: now - 1
+        )
+        store.save(
+            StoredPetPlacement(screenID: desc.id, screenName: desc.name, x: normX, y: normY, edge: edgeRaw, updatedAt: now),
+            isBuiltIn: desc.isBuiltIn,
+            connected: connected
+        )
+        persistPlacementStore(store)
+        lastRestoredTopologyKey = PetDisplayPlacementStore.topologyKey(for: connected)
+
+        defaults.set(desc.id,forKey:"desktopPet.screen")
+        defaults.set(normX,forKey:"desktopPet.x")
+        defaults.set(normY,forKey:"desktopPet.y")
+        defaults.set(edgeRaw,forKey:"desktopPet.edge")
     }
     private func fold(_ side: PetEdge,screen: NSScreen) {
         onInteractionTracked?("cat.drag.fold", "companion")
@@ -700,6 +822,7 @@ struct PetMenuPresentation: Equatable {
         guard !suppressed || fullScreenPinned || hoverPeeking || peekReturning else { return }
         if !dragging {
             guard !finished else { return }
+            settledRestoreWork?.cancel(); settledRestoreWork = nil
             dragging = true
             interruptHUD(dragged: true)
             if hoverPeeking || peekReturning { pinHoverPeek() }

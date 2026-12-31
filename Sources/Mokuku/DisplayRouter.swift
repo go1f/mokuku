@@ -1,6 +1,7 @@
 import AppKit
 import CoreGraphics
 import CryptoKit
+import PostureCore
 
 struct MonitorDisplay: Identifiable, Equatable {
     let id: String
@@ -25,6 +26,12 @@ final class DisplayRouter: ObservableObject {
         let id = displayID(screen)
         let hardware = "\(CGDisplayVendorNumber(id)):\(CGDisplayModelNumber(id)):\(CGDisplaySerialNumber(id)):\(CGDisplayIsBuiltin(id))"
         return SHA256.hash(data: Data(hardware.utf8)).prefix(8).map { String(format: "%02x", $0) }.joined()
+    }
+    func isBuiltIn(_ screen: NSScreen) -> Bool {
+        CGDisplayIsBuiltin(displayID(screen)) != 0
+    }
+    func descriptor(_ screen: NSScreen) -> ConnectedDisplayDescriptor {
+        ConnectedDisplayDescriptor(id: identifier(screen), name: screen.localizedName, isBuiltIn: isBuiltIn(screen))
     }
     func screen(preference: String) -> NSScreen? {
         if preference != "automatic", let chosen = NSScreen.screens.first(where: { identifier($0) == preference }) { return chosen }

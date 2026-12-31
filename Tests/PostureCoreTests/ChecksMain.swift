@@ -47,6 +47,7 @@ struct ChecksMain {
         let chronicleInput = ChronicleInputChecks()
         let adaptiveVision = AdaptiveVisionChecks()
         let checks: [(String, () throws -> Void)] = [
+            ("display topology placement memory", PetChecks().displayTopologyMemory),
             ("pixel angle and endpoint order", suite.testNonSquareImageShoulderAngleAndEndpointOrder),
             ("shoulder angle wrap", suite.testShoulderDeviationWrapsAcrossNinetyDegrees),
             ("preview mirror and letterboxing", suite.testPreviewMirrorAndLetterboxUseSameFitTransform),
